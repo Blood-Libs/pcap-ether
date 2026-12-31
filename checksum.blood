@@ -1,0 +1,196 @@
+/// Fast RFC 1071 Internet Checksum (16-bit one's complement) using 64-bit word accumulation
+/// (`std.bytes.load_u64_le` / `load_u32_le`, 8 bytes per loop iteration, branchless inner loop).
+namespace pcap_ether
+
+/// Fold a 64-bit accumulator into a 16-bit one's complement sum (before final bitwise inversion).
+@inline(always)
+@overflow(wrap)
+priv fn fold_u64_to_u16(acc: u64) -> u16 {
+    let s1: u64 = (acc & 0xFFFF_FFFFu64) + (acc >> 32u64)
+    let s2: u64 = (s1 & 0xFFFFu64) + ((s1 >> 16u64) & 0xFFFFu64) + (s1 >> 32u64)
+    let s3: u64 = (s2 & 0xFFFFu64) + (s2 >> 16u64)
+    ((s3 & 0xFFFFu64) + (s3 >> 16u64)).to_u16()
+}
+
+/// Compute the raw (un-inverted) big-endian 16-bit one's complement sum of `data[start..start + len]`.
+/// Uses RFC 1071 §1(2) byte-order independence: accumulates little-endian 64-bit loads as two
+/// 32-bit halves in `u64` (zero carries/branches in the hot loop up to 16 GiB), folds once to
+/// `u16`, and byte-swaps once at the end. An odd trailing byte is zero-padded on the right.
+@inline
+@overflow(wrap)
+pub fn sum_16bit_range(data: [u8], start: u64, len: u64) -> u64 {
+    let n: u64 = data.len()
+    if len == 0u64 || start >= n {
+        return 0u64
+    }
+    let eff_len: u64 = if len <= n - start { len } else { n - start }
+    let end: u64 = start + eff_len
+    let le_acc: u64 = 0u64
+    let i: u64 = start
+
+    // 8 bytes per iteration: single unaligned 64-bit load, split into two 32-bit limbs -> zero carry checks.
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(data, i)
+        le_acc = le_acc + (w & 0xFFFF_FFFFu64) + (w >> 32u64)
+        i = i + 8u64
+    }
+
+    if i + 4u64 <= end {
+        le_acc = le_acc + std.bytes.load_u32_le(data, i).to_u64()
+        i = i + 4u64
+    }
+
+    if i + 2u64 <= end {
+        le_acc = le_acc + std.bytes.load_u16_le(data, i).to_u64()
+        i = i + 2u64
+    }
+
+    if i < end {
+        // Odd trailing byte: in big-endian it is `[b, 0x00]`; in little-endian `[b, 0x00]` is `b`.
+        le_acc = le_acc + data[i].to_u64()
+    }
+
+    fold_u64_to_u16(le_acc).swap_bytes().to_u64()
+}
+
+/// Incremental RFC 1071 16-bit one's complement accumulator in big-endian word order.
+@derive(Copy, Eq, Show)
+pub struct ChecksumAcc {
+    /// Partial big-endian 16-bit word sum.
+    pub sum: u64,
+}
+
+/// Create a zero-initialized RFC 1071 checksum accumulator.
+@inline(always)
+pub fn ChecksumAcc.new() -> ChecksumAcc {
+    ChecksumAcc { sum: 0u64 }
+}
+
+/// Add a big-endian 16-bit word to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_u16(acc: ChecksumAcc, word: u16) -> ChecksumAcc {
+    ChecksumAcc { sum: acc.sum + word.to_u64() }
+}
+
+/// Add two big-endian 16-bit words from a `u32` to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_u32(acc: ChecksumAcc, word: u32) -> ChecksumAcc {
+    let v: u64 = word.to_u64()
+    ChecksumAcc { sum: acc.sum + (v >> 16u64) + (v & 0xFFFFu64) }
+}
+
+/// Add a 4-byte big-endian array (e.g., IPv4 address) to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_4bytes(acc: ChecksumAcc, bs: [u8; 4]) -> ChecksumAcc {
+    let w0: u64 = (bs[0].to_u64() << 8u64) | bs[1].to_u64()
+    let w1: u64 = (bs[2].to_u64() << 8u64) | bs[3].to_u64()
+    ChecksumAcc { sum: acc.sum + w0 + w1 }
+}
+
+/// Add a 16-byte big-endian array (e.g., IPv6 address) to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_16bytes(acc: ChecksumAcc, bs: [u8; 16]) -> ChecksumAcc {
+    let s: u64 = acc.sum
+    s = s + ((bs[0].to_u64() << 8u64) | bs[1].to_u64())
+    s = s + ((bs[2].to_u64() << 8u64) | bs[3].to_u64())
+    s = s + ((bs[4].to_u64() << 8u64) | bs[5].to_u64())
+    s = s + ((bs[6].to_u64() << 8u64) | bs[7].to_u64())
+    s = s + ((bs[8].to_u64() << 8u64) | bs[9].to_u64())
+    s = s + ((bs[10].to_u64() << 8u64) | bs[11].to_u64())
+    s = s + ((bs[12].to_u64() << 8u64) | bs[13].to_u64())
+    s = s + ((bs[14].to_u64() << 8u64) | bs[15].to_u64())
+    ChecksumAcc { sum: s }
+}
+
+/// Add an arbitrary byte slice range `data[start..start + len]` to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_range(acc: ChecksumAcc, data: [u8], start: u64, len: u64) -> ChecksumAcc {
+    ChecksumAcc { sum: acc.sum + sum_16bit_range(data, start, len) }
+}
+
+/// Add an entire byte slice to the accumulator.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.add_slice(acc: ChecksumAcc, data: [u8]) -> ChecksumAcc {
+    ChecksumAcc { sum: acc.sum + sum_16bit_range(data, 0u64, data.len()) }
+}
+
+/// Finalize to the standard RFC 1071 16-bit one's complement checksum (IPv4, TCP, ICMPv4, ICMPv6).
+/// A computed value of `0x0000` is returned as-is.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.finish(acc: ChecksumAcc) -> u16 {
+    fold_u64_to_u16(acc.sum) ^ 0xFFFFu16
+}
+
+/// Finalize to the RFC 768 UDP checksum where a zero result (`0x0000`) is encoded as `0xFFFF`.
+@inline(always)
+@overflow(wrap)
+pub fn ChecksumAcc.finish_nonzero(acc: ChecksumAcc) -> u16 {
+    let c: u16 = fold_u64_to_u16(acc.sum) ^ 0xFFFFu16
+    if c == 0u16 { 0xFFFFu16 } else { c }
+}
+
+/// Compute the RFC 1071 16-bit one's complement checksum of `data`.
+@inline
+pub fn internet_checksum(data: [u8]) -> u16 {
+    ChecksumAcc.new().add_slice(data).finish()
+}
+
+/// Verify an RFC 1071 checksum over `data` (which already contains its checksum field).
+/// Returns `true` iff the 16-bit one's complement sum folds to `0xFFFF` (i.e., `finish() == 0`).
+@inline
+pub fn verify_internet_checksum(data: [u8]) -> bool {
+    ChecksumAcc.new().add_slice(data).finish() == 0u16
+}
+
+/// Seed a checksum accumulator with an IPv4 pseudo-header (RFC 768 / RFC 793).
+@inline(always)
+@overflow(wrap)
+pub fn ipv4_pseudo_header_sum(src: [u8; 4], dst: [u8; 4], protocol: u8, upper_len: u16) -> ChecksumAcc {
+    ChecksumAcc.new()
+        .add_4bytes(src)
+        .add_4bytes(dst)
+        .add_u16(protocol.to_u16())
+        .add_u16(upper_len)
+}
+
+/// Seed a checksum accumulator with an IPv6 pseudo-header (RFC 8200 §8.1 / RFC 4443 §2.3).
+@inline(always)
+@overflow(wrap)
+pub fn ipv6_pseudo_header_sum(src: [u8; 16], dst: [u8; 16], next_header: u8, upper_len: u32) -> ChecksumAcc {
+    ChecksumAcc.new()
+        .add_16bytes(src)
+        .add_16bytes(dst)
+        .add_u32(upper_len)
+        .add_u16(next_header.to_u16())
+}
+
+/// Compute IPv4 header checksum over a raw IPv4 header slice, ignoring bytes `10..12`
+/// (the checksum field itself). Returns `0xFFFF` if `hdr.len() < 20`.
+@inline
+@overflow(wrap)
+pub fn ipv4_header_checksum(hdr: [u8]) -> u16 {
+    let n: u64 = hdr.len()
+    if n < 20u64 {
+        return 0xFFFFu16
+    }
+    let acc: ChecksumAcc = ChecksumAcc.new()
+        .add_range(hdr, 0u64, 10u64)
+        .add_range(hdr, 12u64, n - 12u64)
+    acc.finish()
+}
+
+/// Verify an IPv4 header checksum in-place inside `frame[start..start + header_len]`.
+@inline
+pub fn verify_ipv4_header_checksum_range(frame: [u8], start: u64, header_len: u64) -> bool {
+    if header_len < 20u64 || start > frame.len() || header_len > frame.len() - start {
+        return false
+    }
+    ChecksumAcc.new().add_range(frame, start, header_len).finish() == 0u16
+}

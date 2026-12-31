@@ -1,0 +1,475 @@
+/// Comprehensive unit tests for RFC 1071 checksums, Ethernet II, 802.1Q/802.1ad VLANs,
+/// ARP, IPv4 (+ options, AH, fragmentation), IPv6 (+ extension headers, anti-DoS cap),
+/// TCP (+ options cursor), UDP, ICMPv4, ICMPv6, `dissect_ethernet`, `dissect_ip`, and `PacketBuilder`.
+namespace pcap_ether
+
+// --- RFC 1071 Checksum Vectors ---
+
+test "checksum: RFC 1071 section 3 canonical vector and odd lengths" {
+    // RFC 1071 §3: octets 00 01 f2 03 f4 f5 f6 f7 -> 1's comp sum = 0xddf2, checksum = 0x220d.
+    let v: [u8; 8] = [0x00u8, 0x01u8, 0xf2u8, 0x03u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8]
+    assert internet_checksum(v) == 0x220du16
+
+    // Appending the checksum yields 0 on verification.
+    let with_csum: [u8; 10] = [0x00u8, 0x01u8, 0xf2u8, 0x03u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0x22u8, 0x0du8]
+    assert verify_internet_checksum(with_csum)
+
+    // RFC 1071 Wikipedia / canonical IPv4 header: checksum at bytes 10..12 is 0xb861.
+    let ipv4_hdr: [u8; 20] = [
+        0x45u8, 0x00u8, 0x00u8, 0x73u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8,
+        0x40u8, 0x11u8, 0xb8u8, 0x61u8, 0xc0u8, 0xa8u8, 0x00u8, 0x01u8,
+        0xc0u8, 0xa8u8, 0x00u8, 0xc7u8,
+    ]
+    assert ipv4_header_checksum(ipv4_hdr) == 0xb861u16
+    assert verify_ipv4_header_checksum_range(ipv4_hdr, 0u64, 20u64)
+
+    // Flipping any bit invalidates verification.
+    let bad_hdr: [u8; 20] = [
+        0x45u8, 0x00u8, 0x00u8, 0x73u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8,
+        0x41u8, 0x11u8, 0xb8u8, 0x61u8, 0xc0u8, 0xa8u8, 0x00u8, 0x01u8,
+        0xc0u8, 0xa8u8, 0x00u8, 0xc7u8,
+    ]
+    assert !verify_ipv4_header_checksum_range(bad_hdr, 0u64, 20u64)
+
+    // Odd-length and 8/4/2/1 boundary carry tests.
+    let carry: [u8; 4] = [0xFFu8, 0x01u8, 0x02u8, 0xFFu8]
+    // 0xFF01 + 0x02FF = 0x10200 -> folded 0x0201 -> ~0x0201 = 0xFDFE.
+    assert internet_checksum(carry) == 0xFDFEu16
+
+    let odd3: [u8; 3] = [0x12u8, 0x34u8, 0x56u8]
+    // 0x1234 + 0x5600 = 0x6834 -> ~0x6834 = 0x97CB.
+    assert internet_checksum(odd3) == 0x97CBu16
+
+    // UDP nonzero rule: raw sum 0xFFFF -> ones_complement 0x0000 -> finish_nonzero 0xFFFF.
+    let all_ff: [u8; 2] = [0xFFu8, 0xFFu8]
+    assert ChecksumAcc.new().add_slice(all_ff).finish() == 0x0000u16
+    assert ChecksumAcc.new().add_slice(all_ff).finish_nonzero() == 0xFFFFu16
+}
+
+// --- Ethernet II + IPv4 + TCP (with options) ---
+
+test "ipv4 tcp: builder + dissector + options cursor + checksum verification" {
+    let src_mac: [u8; 6] = [0x02u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+    let dst_mac: [u8; 6] = [0x06u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8]
+    let src_ip: [u8; 4] = [10u8, 0u8, 1u8, 42u8]
+    let dst_ip: [u8; 4] = [192u8, 168u8, 50u8, 9u8]
+
+    let tcp_opts_list: [TcpOption; 6] = [
+        .Mss(1460u16),
+        .SackPermitted,
+        .Timestamp { ts_val: 0x1122_3344u32, ts_ecr: 0x5566_7788u32 },
+        .Noop,
+        .WindowScale(7u8),
+        .Sack {
+            count: 2u8,
+            b0: TcpSackBlock { left_edge: 1000u32, right_edge: 2000u32 },
+            b1: TcpSackBlock { left_edge: 3000u32, right_edge: 4500u32 },
+            b2: TcpSackBlock { left_edge: 0u32, right_edge: 0u32 },
+            b3: TcpSackBlock { left_edge: 0u32, right_edge: 0u32 },
+        },
+    ]
+    let tcp_opts_wire: Vec<u8> = encode_tcp_options(tcp_opts_list)?
+    // 4 + 2 + 10 + 1 + 3 + 18 = 38 -> padded to 40 bytes.
+    assert tcp_opts_wire.len() == 40u64
+
+    let ip_opts: [u8; 4] = [0x01u8, 0x01u8, 0x01u8, 0x00u8]
+    let payload: [u8; 13] = [
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x20u8, 0x48u8,
+        0x54u8, 0x54u8, 0x50u8, 0x2Fu8, 0x31u8, 0x0Au8,
+    ]
+    let flags: u16 = TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_ECE | TCP_FLAG_NS
+
+    let frame: Vec<u8> = PacketBuilder.ethernet2(src_mac, dst_mac)
+        .ipv4(src_ip, dst_ip, 64u8)
+        .ipv4_config(Ipv4Config { dscp: 46u8, ecn: 2u8, identification: 0xBEEFu16, dont_fragment: true, more_fragments: false, frag_offset: 0u16 }, ip_opts)
+        .tcp(54321u16, 443u16, 0xDEAD_0001u32, 0xCAFE_0002u32, flags, 65535u16)
+        .tcp_options(tcp_opts_wire.view_of())
+        .build(payload)?
+
+    let pkt: ParsedPacket = dissect_ethernet(frame.view_of())?
+    assert verify_checksums(pkt, frame.view_of())
+    assert pkt.vlans.len() == 0u64
+
+    let .Some(eth) = pkt.ethernet else { assert false; return }
+    assert eth.src_mac == src_mac
+    assert eth.dst_mac == dst_mac
+    assert eth.ethertype == ETHERTYPE_IPV4
+
+    match pkt.net {
+        .Ipv4(v4) => {
+            assert v4.version == 4u8
+            assert v4.ihl == 6u8
+            assert v4.dscp == 46u8
+            assert v4.ecn == 2u8
+            assert v4.identification == 0xBEEFu16
+            assert v4.dont_fragment
+            assert !v4.more_fragments
+            assert v4.frag_offset == 0u16
+            assert v4.ttl == 64u8
+            assert v4.protocol == IP_PROTO_TCP
+            assert v4.src == src_ip
+            assert v4.dst == dst_ip
+            assert v4.options.len == 4u64
+            assert v4.verify_checksum(frame.view_of())
+        },
+        _ => assert false,
+    }
+
+    match pkt.transport {
+        .Tcp(tcp) => {
+            assert tcp.src_port == 54321u16
+            assert tcp.dst_port == 443u16
+            assert tcp.seq == 0xDEAD_0001u32
+            assert tcp.ack == 0xCAFE_0002u32
+            assert tcp.data_offset == 15u8
+            assert tcp.syn() && tcp.ack_flag() && tcp.ece() && tcp.ns()
+            assert !tcp.fin() && !tcp.rst() && !tcp.psh() && !tcp.urg() && !tcp.cwr()
+            assert tcp.window_size == 65535u16
+            assert tcp.options.len == 40u64
+
+            let cur: TcpOptionsCursor = TcpOptionsCursor.new(tcp.options)
+            assert cur.next(frame.view_of())? == .Some(.Mss(1460u16))
+            assert cur.next(frame.view_of())? == .Some(.SackPermitted)
+            assert cur.next(frame.view_of())? == .Some(.Timestamp { ts_val: 0x1122_3344u32, ts_ecr: 0x5566_7788u32 })
+            assert cur.next(frame.view_of())? == .Some(.Noop)
+            assert cur.next(frame.view_of())? == .Some(.WindowScale(7u8))
+            let .Some(.Sack { count, b0, b1, .. }) = cur.next(frame.view_of())? else { assert false; return }
+            assert count == 2u8
+            assert b0.left_edge == 1000u32 && b0.right_edge == 2000u32
+            assert b1.left_edge == 3000u32 && b1.right_edge == 4500u32
+            assert cur.next(frame.view_of())? == .Some(.EndOfList)
+            assert cur.next(frame.view_of())? == .None
+        },
+        _ => assert false,
+    }
+
+    assert pkt.payload.len == 13u64
+    assert frame.view_of()[pkt.payload.start..pkt.payload.end()][0] == 0x47u8
+    assert frame.view_of()[pkt.payload.start..pkt.payload.end()][12] == 0x0Au8
+}
+
+// --- 802.1Q / 802.1ad QinQ VLAN + IPv6 + Extension Headers + ICMPv6 ---
+
+test "qinq ipv6 extension headers + icmpv6 roundtrip and cursor" {
+    let src_mac: [u8; 6] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8]
+    let dst_mac: [u8; 6] = [0x33u8, 0x33u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let src6: [u8; 16] = [
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0au8,
+    ]
+    let dst6: [u8; 16] = [
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0bu8,
+    ]
+    // HopByHop (8 bytes total -> body 7 bytes: hdr_ext_len=0 + 6 bytes PadN)
+    let hbh_body: [u8; 7] = [0u8, 0x01u8, 0x04u8, 0u8, 0u8, 0u8, 0u8]
+    // Routing (16 bytes total -> body 15 bytes: hdr_ext_len=1 + 14 bytes)
+    let route_body: [u8; 15] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    // Destination Options (8 bytes total -> body 7 bytes)
+    let dstopt_body: [u8; 7] = [0u8, 0x01u8, 0x04u8, 0u8, 0u8, 0u8, 0u8]
+    let ping_data: [u8; 8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+    let frame: Vec<u8> = PacketBuilder.ethernet2(src_mac, dst_mac)
+        .vlan_with_tpid(ETHERTYPE_QINQ, 300u16, 5u8, true)
+        .vlan(42u16, 2u8, false)
+        .ipv6(src6, dst6, 255u8)
+        .ipv6_flow(0xA4u8, 0x5_4321u32)
+        .ipv6_ext(IP_PROTO_HOPOPT, hbh_body)
+        .ipv6_ext(IP_PROTO_IPV6_ROUTE, route_body)
+        .ipv6_ext(IP_PROTO_IPV6_OPTS, dstopt_body)
+        .icmpv6_echo_request(0x1234u16, 0x0007u16)
+        .build(ping_data)?
+
+    let pkt: ParsedPacket = dissect_ethernet(frame.view_of())?
+    assert verify_checksums(pkt, frame.view_of())
+    assert pkt.vlans.len() == 2u64
+    assert pkt.vlans.outer_vid() == .Some(300u16)
+    assert pkt.vlans.inner_vid() == .Some(42u16)
+    assert pkt.vlans.outer.tpid == ETHERTYPE_QINQ
+    assert pkt.vlans.outer.pcp == 5u8 && pkt.vlans.outer.dei
+    assert pkt.vlans.inner.tpid == ETHERTYPE_VLAN
+    assert pkt.vlans.inner.pcp == 2u8 && !pkt.vlans.inner.dei
+
+    match pkt.net {
+        .Ipv6(v6) => {
+            assert v6.traffic_class == 0xA4u8
+            assert v6.flow_label == 0x5_4321u32
+            assert v6.hop_limit == 255u8
+            assert v6.next_header == IP_PROTO_HOPOPT
+            assert v6.payload_protocol == IP_PROTO_ICMPV6
+            assert v6.ext_count == 3u8
+            assert v6.ext_headers.len == 32u64
+            assert !v6.fragmented
+            assert v6.src == src6 && v6.dst == dst6
+
+            let cur: Ipv6ExtCursor = Ipv6ExtCursor.from_header(v6)
+            let .Some(e1) = cur.next(frame.view_of())? else { assert false; return }
+            assert e1.kind == .HopByHop && e1.range.len == 8u64 && e1.next_header == IP_PROTO_IPV6_ROUTE
+            let .Some(e2) = cur.next(frame.view_of())? else { assert false; return }
+            assert e2.kind == .Routing && e2.range.len == 16u64 && e2.next_header == IP_PROTO_IPV6_OPTS
+            let .Some(e3) = cur.next(frame.view_of())? else { assert false; return }
+            assert e3.kind == .DestinationOptions && e3.range.len == 8u64 && e3.next_header == IP_PROTO_ICMPV6
+            assert cur.next(frame.view_of())? == .None
+        },
+        _ => assert false,
+    }
+
+    match pkt.transport {
+        .Icmpv6(ic) => {
+            assert ic.icmp_type == 128u8 && ic.code == 0u8
+            assert ic.kind() == .EchoRequest
+            assert ic.echo_id() == 0x1234u16
+            assert ic.echo_seq() == 0x0007u16
+        },
+        _ => assert false,
+    }
+    assert pkt.payload.len == 8u64
+}
+
+// --- ARP Request & Reply ---
+
+test "arp: request and reply roundtrip + error checks" {
+    let sha: [u8; 6] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8]
+    let tha: [u8; 6] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8]
+    let spa: [u8; 4] = [192u8, 168u8, 1u8, 10u8]
+    let tpa: [u8; 4] = [192u8, 168u8, 1u8, 1u8]
+
+    let req: ArpPacket = ArpPacket.request(sha, spa, tpa)
+    let frame: Vec<u8> = PacketBuilder.ethernet2(sha, [0xFFu8; 6])
+        .arp(req)
+        .build([])?
+    assert frame.len() == 42u64
+
+    let pkt: ParsedPacket = dissect_ethernet(frame.view_of())?
+    match pkt.net {
+        .Arp(a) => {
+            assert a.is_request() && !a.is_reply()
+            assert a.sha == sha && a.spa == spa && a.tpa == tpa
+        },
+        _ => assert false,
+    }
+
+    let rep: ArpPacket = ArpPacket.reply(tha, tpa, sha, spa)
+    let rep_frame: Vec<u8> = PacketBuilder.ethernet2(tha, sha)
+        .vlan(100u16, 0u8, false)
+        .arp(rep)
+        .build([])?
+    let rep_pkt: ParsedPacket = dissect_ethernet(rep_frame.view_of())?
+    assert rep_pkt.vlans.outer_vid() == .Some(100u16)
+    match rep_pkt.net {
+        .Arp(a) => {
+            assert a.is_reply() && a.sha == tha && a.tha == sha
+        },
+        _ => assert false,
+    }
+}
+
+// --- UDP, ICMPv4, Fragmented IPv4/IPv6, Raw IP ---
+
+test "udp, icmpv4, icmpv6 NDP, and raw dissect_ip" {
+    let src4: [u8; 4] = [172u8, 16u8, 0u8, 1u8]
+    let dst4: [u8; 4] = [8u8, 8u8, 8u8, 8u8]
+    let dns_q: [u8; 12] = [0x12u8, 0x34u8, 0x01u8, 0x00u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    let udp_frame: Vec<u8> = PacketBuilder.ethernet2([1u8; 6], [2u8; 6])
+        .ipv4(src4, dst4, 64u8)
+        .udp(53000u16, 53u16)
+        .build(dns_q)?
+    // Add 10 bytes of trailing Ethernet padding to ensure IPv4 total_len trims payload properly.
+    let padded: Vec<u8> = Vec.with_capacity<u8>(udp_frame.len() + 10u64)
+    for b in udp_frame { padded.push(b) }
+    for _ in 0..10 { padded.push(0u8) }
+
+    let upkt: ParsedPacket = dissect_ethernet(padded.view_of())?
+    assert verify_checksums(upkt, padded.view_of())
+    assert upkt.payload.len == 12u64
+    match upkt.transport {
+        .Udp(u) => {
+            assert u.src_port == 53000u16 && u.dst_port == 53u16 && u.length == 20u16 && u.checksum != 0u16
+        },
+        _ => assert false,
+    }
+
+    // Raw IPv4 + ICMPv4 Destination Unreachable (Frag Needed, Next-Hop MTU = 1400).
+    let raw_icmp: Vec<u8> = PacketBuilder.raw_ip()
+        .ipv4(src4, dst4, 128u8)
+        .icmpv4(3u8, 4u8, [0u8, 0u8, 0x05u8, 0x78u8])
+        .build([0x45u8, 0u8, 0u8, 28u8, 0u8, 0u8, 0u8, 0u8])?
+    let ipkt: ParsedPacket = dissect_ip(raw_icmp.view_of())?
+    assert ipkt.ethernet.is_none()
+    assert verify_checksums(ipkt, raw_icmp.view_of())
+    match ipkt.transport {
+        .Icmpv4(ic) => {
+            assert ic.kind() == .DestUnreachable
+            assert ic.code == 4u8
+            assert ic.next_hop_mtu() == 1400u16
+        },
+        _ => assert false,
+    }
+
+    // IPv6 Neighbor Advertisement flags (R=1, S=1, O=0) + UDP over IPv6 zero checksum rejection.
+    let src6: [u8; 16] = [0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let dst6: [u8; 16] = [0xFFu8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let na_raw: Vec<u8> = PacketBuilder.raw_ip()
+        .ipv6(src6, dst6, 255u8)
+        .icmpv6(136u8, 0u8, [0xC0u8, 0u8, 0u8, 0u8])
+        .build(src6)?
+    let napkt: ParsedPacket = dissect_ip(na_raw.view_of())?
+    assert verify_checksums(napkt, na_raw.view_of())
+    match napkt.transport {
+        .Icmpv6(ic) => {
+            assert ic.kind() == .NeighborAdvertisement
+            assert ic.na_router() && ic.na_solicited() && !ic.na_override()
+        },
+        _ => assert false,
+    }
+
+    // UDP over IPv6 rejects checksum == 0; UDP over IPv4 allows checksum == 0.
+    let zero_udp: [u8; 8] = [0x00u8, 0x35u8, 0x00u8, 0x35u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8]
+    assert verify_udp_checksum_ipv4(src4, dst4, zero_udp)
+    assert !verify_udp_checksum_ipv6(src6, dst6, zero_udp)
+}
+
+// --- Negative / Security / Anti-DoS Validation Tests ---
+
+test "security: IPv6 HopByHop not first, anti-DoS >16 ext headers, fragmented IP, bad IHL/data_offset" {
+    let src6: [u8; 16] = [0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let dst6: [u8; 16] = [0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    let ext7: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // HopByHop after Routing must fail with HopByHopNotFirst.
+    let bad_hbh: Vec<u8> = PacketBuilder.raw_ip()
+        .ipv6(src6, dst6, 64u8)
+        .ipv6_ext(IP_PROTO_IPV6_ROUTE, ext7)
+        .ipv6_ext(IP_PROTO_HOPOPT, ext7)
+        .udp(1000u16, 2000u16)
+        .build([1u8, 2u8])?
+    let r_hbh: Result<ParsedPacket, ParseError> = try dissect_ip(bad_hbh.view_of())
+    assert r_hbh == .Err(.HopByHopNotFirst)
+
+    // 17 chained DestinationOptions headers must hit TooManyExtHeaders anti-DoS limit (16).
+    let b: PacketBuilder = PacketBuilder.raw_ip().ipv6(src6, dst6, 64u8)
+    let k: u64 = 0u64
+    while k < 17u64 {
+        b = b.ipv6_ext(IP_PROTO_IPV6_OPTS, ext7)
+        k = k + 1u64
+    }
+    let dos_pkt: Vec<u8> = b.udp(1u16, 2u16).build([])?
+    let r_dos: Result<ParsedPacket, ParseError> = try dissect_ip(dos_pkt.view_of())
+    assert r_dos == .Err(.TooManyExtHeaders { limit: MAX_IPV6_EXT_HEADERS })
+
+    // Fragmented IPv6 stops before transport parsing (`transport == .None`, `fragmented == true`).
+    let frag_body: [u8; 7] = [0u8, 0x00u8, 0x01u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8] // offset=0, M=1
+    let frag_pkt: Vec<u8> = PacketBuilder.raw_ip()
+        .ipv6(src6, dst6, 64u8)
+        .ipv6_ext(IP_PROTO_IPV6_FRAG, frag_body)
+        .udp(5000u16, 5001u16)
+        .build([9u8, 8u8, 7u8])?
+    let fp: ParsedPacket = dissect_ip(frag_pkt.view_of())?
+    assert fp.transport == .None
+    match fp.net {
+        .Ipv6(v6) => {
+            assert v6.fragmented
+            let cur: Ipv6ExtCursor = Ipv6ExtCursor.from_header(v6)
+            let .Some(fe) = cur.next(frag_pkt.view_of())? else { assert false; return }
+            let finfo: Ipv6FragmentInfo = parse_ipv6_fragment(frag_pkt.view_of(), fe.range)?
+            assert finfo.is_fragmenting() && finfo.more_fragments && finfo.identification == 0x1234_5678u32
+        },
+        _ => assert false,
+    }
+
+    // Bad IPv4 IHL (< 5) and bad TCP data_offset (< 5).
+    let bad_ihl: [u8; 20] = [
+        0x44u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 64u8, 6u8,
+        0u8, 0u8, 10u8, 0u8, 0u8, 1u8, 10u8, 0u8, 0u8, 2u8,
+    ]
+    assert (try dissect_ip(bad_ihl)) == .Err(.InvalidIhl { ihl: 4u8 })
+
+    let bad_tcp: [u8; 20] = [
+        0u8, 80u8, 0u8, 81u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0x40u8, 0x02u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert (try parse_tcp(bad_tcp, 0u64, 20u64)) == .Err(.InvalidTcpDataOffset { data_offset: 4u8 })
+}
+
+test "edge cases: long checksum, IPv4/IPv6 Auth Header, UDP zero-len, ICMPv4 Timestamp, unknown protocols, TCP TFO" {
+    // 1. Long buffer checksum (79 bytes -> 9x8 + 4 + 2 + 1) matches naive 16-bit big-endian sum.
+    let buf: Vec<u8> = Vec.with_capacity<u8>(79u64)
+    let k: u64 = 0u64
+    while k < 79u64 {
+        buf.push(((k * 37u64 + 13u64) & 0xFFu64).to_u8())
+        k = k + 1u64
+    }
+    let fast_cs: u16 = internet_checksum(buf.view_of())
+    let naive_sum: u64 = 0u64
+    let p: u64 = 0u64
+    while p + 1u64 < 79u64 {
+        naive_sum = naive_sum + ((buf[p].to_u64() << 8u64) | buf[p + 1u64].to_u64())
+        p = p + 2u64
+    }
+    naive_sum = naive_sum + (buf[78u64].to_u64() << 8u64)
+    while (naive_sum >> 16u64) != 0u64 {
+        naive_sum = (naive_sum & 0xFFFFu64) + (naive_sum >> 16u64)
+    }
+    let naive_cs: u16 = (naive_sum.to_u16()) ^ 0xFFFFu16
+    assert fast_cs == naive_cs
+
+    // 2. IPv6 with Auth Header (protocol 51, payload_len_enc=1 -> (1+2)*4 = 12 bytes -> body 11 bytes).
+    let src6: [u8; 16] = [0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let dst6: [u8; 16] = [0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    let ah_body: [u8; 11] = [1u8, 0u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8, 0u8, 0u8, 0u8, 1u8]
+    let ah_pkt: Vec<u8> = PacketBuilder.ethernet2([1u8; 6], [2u8; 6])
+        .ipv6(src6, dst6, 64u8)
+        .ipv6_ext(IP_PROTO_AUTH, ah_body)
+        .udp(4000u16, 4001u16)
+        .build([0xCAu8, 0xFEu8])?
+    let ap: ParsedPacket = dissect_ethernet(ah_pkt.view_of())?
+    match ap.net {
+        .Ipv6(v6) => {
+            assert v6.ext_count == 1u8 && v6.payload_protocol == IP_PROTO_UDP
+            let cur: Ipv6ExtCursor = Ipv6ExtCursor.from_header(v6)
+            let .Some(e) = cur.next(ah_pkt.view_of())? else { assert false; return }
+            assert e.kind == .Auth && e.range.len == 12u64
+        },
+        _ => assert false,
+    }
+    assert ap.transport is .Udp(UdpHeader { src_port: 4000u16, dst_port: 4001u16, .. })
+
+    // 3. UDP length == 0 fallback vs length < 8 error.
+    let udp_zero_len: [u8; 12] = [0x04u8, 0x00u8, 0x08u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    let (uh, upay): (UdpHeader, PayloadRange) = parse_udp(udp_zero_len, 0u64, 12u64)?
+    assert uh.length == 0u16 && upay.len == 4u64
+    let udp_bad_len: [u8; 10] = [0x04u8, 0x00u8, 0x08u8, 0x00u8, 0u8, 5u8, 0u8, 0u8, 1u8, 2u8]
+    assert (try parse_udp(udp_bad_len, 0u64, 10u64)) == .Err(.InvalidUdpLength { length: 5u16 })
+
+    // 4. ICMPv4 Timestamp (type=13, code=0) requires exact length 20.
+    let ts_ok: [u8; 20] = [
+        13u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8,
+        0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 30u8,
+    ]
+    let (tsh, tspay): (Icmpv4Header, PayloadRange) = parse_icmpv4(ts_ok, 0u64, 20u64)?
+    assert tsh.kind() == .TimestampRequest && tspay.len == 0u64
+    assert (try parse_icmpv4(ts_ok, 0u64, 12u64)) is .Err(.Truncated { layer: .Icmpv4, needed: 20u64, .. })
+
+    // 5. Unknown EtherType (LLDP 0x88CC) preserves raw payload.
+    let lldp: [u8; 18] = [
+        0x01u8, 0x80u8, 0xC2u8, 0x00u8, 0x00u8, 0x0Eu8,
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+        0x88u8, 0xCCu8,
+        0x02u8, 0x02u8, 0x00u8, 0x00u8,
+    ]
+    let lp: ParsedPacket = dissect_ethernet(lldp)?
+    assert lp.net == .None && lp.transport == .None && lp.payload.start == 14u64 && lp.payload.len == 4u64
+
+    // 6. TCP unknown option (kind 34 TFO) + malformed len=1 rejection.
+    let raw_opts: [u8; 8] = [34u8, 6u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 1u8, 0u8]
+    let tc: TcpOptionsCursor = TcpOptionsCursor.new(PayloadRange.new(0u64, 8u64))
+    let .Some(.Unknown { kind, data }) = tc.next(raw_opts)? else { assert false; return }
+    assert kind == 34u8 && data.start == 2u64 && data.len == 4u64
+    assert tc.next(raw_opts)? == .Some(.Noop)
+    assert tc.next(raw_opts)? == .Some(.EndOfList)
+
+    let bad_opt: [u8; 4] = [34u8, 1u8, 0u8, 0u8]
+    let tc_bad: TcpOptionsCursor = TcpOptionsCursor.new(PayloadRange.new(0u64, 4u64))
+    assert (try tc_bad.next(bad_opt)) == .Err(.InvalidTcpOption { kind: 34u8, len: 1u8 })
+}

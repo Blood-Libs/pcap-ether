@@ -1,0 +1,226 @@
+/// Classic libpcap (PCAP) zero-copy streaming reader and writer supporting little-endian,
+/// big-endian, microsecond, and nanosecond timestamp variants (IETF draft-ietf-opsawg-pcap).
+namespace pcap_ether
+
+/// PCAP global header length in bytes (`24`).
+pub const PCAP_GLOBAL_HEADER_LEN: u64 = 24u64
+/// PCAP per-packet record header length in bytes (`16`).
+pub const PCAP_RECORD_HEADER_LEN: u64 = 16u64
+
+/// Standard PCAP magic (little-endian file, microsecond timestamps): `0xA1B2C3D4` as LE.
+pub const PCAP_MAGIC_US_LE: u32 = 0xA1B2_C3D4u32
+/// Standard PCAP magic (big-endian file, microsecond timestamps): `0xD4C3B2A1` as LE.
+pub const PCAP_MAGIC_US_BE: u32 = 0xD4C3_B2A1u32
+/// Nanosecond PCAP magic (little-endian file, nanosecond timestamps): `0xA1B23C4D` as LE.
+pub const PCAP_MAGIC_NS_LE: u32 = 0xA1B2_3C4Du32
+/// Nanosecond PCAP magic (big-endian file, nanosecond timestamps): `0x4D3CB2A1` as LE.
+pub const PCAP_MAGIC_NS_BE: u32 = 0x4D3C_B2A1u32
+
+/// Subsecond timestamp precision of a PCAP capture file.
+@derive(Copy, Eq, Show)
+pub enum TimestampResolution {
+    Microseconds,
+    Nanoseconds,
+}
+
+/// Decoded 24-byte classic PCAP global header.
+@derive(Copy, Eq, Show)
+pub struct PcapGlobalHeader {
+    pub endian: Endian,
+    pub resolution: TimestampResolution,
+    pub version_major: u16,
+    pub version_minor: u16,
+    pub thiszone: i32,
+    pub sigfigs: u32,
+    pub snaplen: u32,
+    pub linktype: u32,
+}
+
+/// Decoded 16-byte PCAP packet record header plus zero-copy `data_range` into the capture buffer.
+@derive(Copy, Eq, Show)
+pub struct PcapRecord {
+    /// Timestamp seconds since Unix epoch.
+    pub ts_sec: u32,
+    /// Subsecond timestamp (microseconds or nanoseconds per `PcapGlobalHeader.resolution`).
+    pub ts_subsec: u32,
+    /// Number of octets of packet saved in file (`data_range.len == incl_len`).
+    pub incl_len: u32,
+    /// Original length of packet on the wire.
+    pub orig_len: u32,
+    /// Zero-copy byte range of captured packet bytes inside the PCAP buffer.
+    pub data_range: PayloadRange,
+}
+
+/// Zero-allocation streaming PCAP cursor over a `[u8]` capture buffer.
+@derive(Copy, Eq, Show)
+pub struct PcapReader {
+    pub header: PcapGlobalHeader,
+    pub pos: u64,
+}
+
+@inline(always)
+priv fn read_u16_e(buf: [u8], at: u64, endian: Endian) -> u16 {
+    match endian {
+        .Little => std.bytes.load_u16_le(buf, at),
+        .Big => std.bytes.load_u16_be(buf, at),
+    }
+}
+
+@inline(always)
+priv fn read_u32_e(buf: [u8], at: u64, endian: Endian) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(buf, at),
+        .Big => std.bytes.load_u32_be(buf, at),
+    }
+}
+
+/// Parse the 24-byte PCAP global header and open a streaming `PcapReader`. Zero allocations.
+@inline
+pub fn PcapReader.open(buf: [u8]) -> PcapReader fails { ParseError } {
+    let n: u64 = buf.len()
+    if n < PCAP_GLOBAL_HEADER_LEN {
+        fail .Truncated { layer: .Pcap, needed: PCAP_GLOBAL_HEADER_LEN, actual: n }
+    }
+    let raw_le: u32 = std.bytes.load_u32_le(buf, 0u64)
+    let (endian, resolution): (Endian, TimestampResolution) = if raw_le == PCAP_MAGIC_US_LE {
+        (.Little, .Microseconds)
+    } else if raw_le == PCAP_MAGIC_US_BE {
+        (.Big, .Microseconds)
+    } else if raw_le == PCAP_MAGIC_NS_LE {
+        (.Little, .Nanoseconds)
+    } else if raw_le == PCAP_MAGIC_NS_BE {
+        (.Big, .Nanoseconds)
+    } else {
+        fail .InvalidPcapMagic { magic: raw_le }
+    }
+
+    let version_major: u16 = read_u16_e(buf, 4u64, endian)
+    let version_minor: u16 = read_u16_e(buf, 6u64, endian)
+    let thiszone: i32 = read_u32_e(buf, 8u64, endian).to_i32()
+    let sigfigs: u32 = read_u32_e(buf, 12u64, endian)
+    let snaplen: u32 = read_u32_e(buf, 16u64, endian)
+    let linktype: u32 = read_u32_e(buf, 20u64, endian)
+
+    let header: PcapGlobalHeader = PcapGlobalHeader {
+        endian,
+        resolution,
+        version_major,
+        version_minor,
+        thiszone,
+        sigfigs,
+        snaplen,
+        linktype,
+    }
+    PcapReader { header, pos: PCAP_GLOBAL_HEADER_LEN }
+}
+
+/// Read the next packet record from `buf`, advancing `r.pos`. Zero heap allocations.
+/// Returns `.None` at exact EOF; fails with `.Truncated` on trailing partial headers or records.
+@inline
+@overflow(wrap)
+pub fn PcapReader.next_record(mut r: PcapReader, buf: [u8]) -> Option<PcapRecord> fails { ParseError } {
+    let n: u64 = buf.len()
+    if r.pos == n {
+        return .None
+    }
+    if r.pos > n || n - r.pos < PCAP_RECORD_HEADER_LEN {
+        let actual: u64 = if r.pos <= n { n - r.pos } else { 0u64 }
+        fail .Truncated { layer: .Pcap, needed: PCAP_RECORD_HEADER_LEN, actual }
+    }
+    let e: Endian = r.header.endian
+    let ts_sec: u32 = read_u32_e(buf, r.pos, e)
+    let ts_subsec: u32 = read_u32_e(buf, r.pos + 4u64, e)
+    let incl_len: u32 = read_u32_e(buf, r.pos + 8u64, e)
+    let orig_len: u32 = read_u32_e(buf, r.pos + 12u64, e)
+
+    let data_start: u64 = r.pos + PCAP_RECORD_HEADER_LEN
+    let incl_u64: u64 = incl_len.to_u64()
+    if incl_u64 > n - data_start {
+        fail .Truncated { layer: .Pcap, needed: incl_u64, actual: n - data_start }
+    }
+    r.pos = data_start + incl_u64
+    .Some(PcapRecord {
+        ts_sec,
+        ts_subsec,
+        incl_len,
+        orig_len,
+        data_range: PayloadRange { start: data_start, len: incl_u64 },
+    })
+}
+
+/// Classic PCAP writer producing valid libpcap v2.4 byte streams in LE or BE, us or ns.
+pub struct PcapWriter {
+    priv out: std.bytes.Bytes,
+    priv endian: Endian,
+    priv resolution: TimestampResolution,
+}
+
+priv fn push_u16_e(mut out: std.bytes.Bytes, v: u16, endian: Endian) {
+    match endian {
+        .Little => out.push_u16_le(v),
+        .Big => out.push_u16_be(v),
+    }
+}
+
+priv fn push_u32_e(mut out: std.bytes.Bytes, v: u32, endian: Endian) {
+    match endian {
+        .Little => out.push_u32_le(v),
+        .Big => out.push_u32_be(v),
+    }
+}
+
+/// Create a `PcapWriter` with default little-endian microsecond format (version 2.4).
+pub fn PcapWriter.new(linktype: u32, snaplen: u32) -> PcapWriter {
+    PcapWriter.with_config(.Little, .Microseconds, snaplen, linktype)
+}
+
+/// Create a `PcapWriter` with explicit endianness, timestamp resolution, `snaplen`, and `linktype`.
+pub fn PcapWriter.with_config(
+    endian: Endian,
+    resolution: TimestampResolution,
+    snaplen: u32,
+    linktype: u32,
+) -> PcapWriter {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let magic: u32 = match resolution {
+        .Microseconds => PCAP_MAGIC_US_LE,
+        .Nanoseconds => PCAP_MAGIC_NS_LE,
+    }
+    push_u32_e(mut out, magic, endian)
+    push_u16_e(mut out, 2u16, endian)
+    push_u16_e(mut out, 4u16, endian)
+    push_u32_e(mut out, 0u32, endian)
+    push_u32_e(mut out, 0u32, endian)
+    push_u32_e(mut out, snaplen, endian)
+    push_u32_e(mut out, linktype, endian)
+    PcapWriter { out: move out, endian, resolution }
+}
+
+/// Append a captured packet record to the PCAP stream.
+pub fn PcapWriter.write_record(
+    mut w: PcapWriter,
+    ts_sec: u32,
+    ts_subsec: u32,
+    orig_len: u32,
+    data: [u8],
+) fails { ParseError } {
+    if data.len() > 0xFFFF_FFFFu64 {
+        fail .PayloadTooLarge { len: data.len(), max: 0xFFFF_FFFFu64 }
+    }
+    let incl_len: u32 = data.len().to_u32()
+    push_u32_e(mut w.out, ts_sec, w.endian)
+    push_u32_e(mut w.out, ts_subsec, w.endian)
+    push_u32_e(mut w.out, incl_len, w.endian)
+    push_u32_e(mut w.out, orig_len, w.endian)
+    w.out.push_bytes(data)
+}
+
+/// Current byte length of the serialized PCAP buffer.
+pub fn PcapWriter.len(w: PcapWriter) -> u64 {
+    w.out.len()
+}
+
+/// Consume the writer and return the serialized PCAP file as `Vec<u8>`.
+pub fn PcapWriter.into_bytes(move w: PcapWriter) -> Vec<u8> {
+    w.out.into_vec()
+}

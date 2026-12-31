@@ -1,0 +1,287 @@
+/// Link-layer zero-copy parsers and serializers: Ethernet II, IEEE 802.1Q / 802.1ad (QinQ)
+/// VLAN tags (up to 2 stacked tags), and ARP (IPv4-over-Ethernet).
+namespace pcap_ether
+
+/// Minimum length in bytes of an Ethernet II header (`14`).
+pub const ETHERNET2_HEADER_LEN: u64 = 14u64
+/// Length in bytes of a single 802.1Q / 802.1ad VLAN tag (`4`).
+pub const VLAN_HEADER_LEN: u64 = 4u64
+/// Length in bytes of an Ethernet+IPv4 ARP packet (`28`).
+pub const ARP_ETH_IPV4_LEN: u64 = 28u64
+
+/// Decoded Ethernet II link-layer header (14 bytes on the wire).
+@derive(Copy, Eq, Show)
+pub struct Ethernet2Header {
+    /// Destination MAC address (6 bytes).
+    pub dst_mac: [u8; 6],
+    /// Source MAC address (6 bytes).
+    pub src_mac: [u8; 6],
+    /// EtherType / protocol identifier in host byte order (e.g., `0x0800` for IPv4).
+    pub ethertype: u16,
+}
+
+/// Decoded single IEEE 802.1Q or 802.1ad VLAN tag (4 bytes on the wire).
+@derive(Copy, Eq, Show)
+pub struct VlanHeader {
+    /// Outer Tag Protocol Identifier that introduced this tag (`0x8100`, `0x88A8`, or `0x9100`).
+    pub tpid: u16,
+    /// Priority Code Point (3 bits, `0..=7`).
+    pub pcp: u8,
+    /// Drop Eligible Indicator / CFI (1 bit).
+    pub dei: bool,
+    /// VLAN Identifier (12 bits, `0..=4095`).
+    pub vid: u16,
+    /// Encapsulated EtherType following this VLAN tag.
+    pub ethertype: u16,
+}
+
+/// Zero-allocation stack of up to 2 VLAN tags (802.1Q single tag or 802.1ad QinQ double tag).
+@derive(Copy, Eq, Show)
+pub struct VlanStack {
+    /// Number of valid VLAN tags (`0`, `1`, or `2`).
+    pub count: u8,
+    /// First (outermost) VLAN tag; meaningful when `count >= 1`.
+    pub outer: VlanHeader,
+    /// Second (inner) VLAN tag; meaningful when `count >= 2`.
+    pub inner: VlanHeader,
+}
+
+/// Construct a zeroed `VlanHeader`.
+@inline(always)
+pub fn VlanHeader.zero() -> VlanHeader {
+    VlanHeader { tpid: 0u16, pcp: 0u8, dei: false, vid: 0u16, ethertype: 0u16 }
+}
+
+/// Construct an empty `VlanStack` (`count == 0`).
+@inline(always)
+pub fn VlanStack.empty() -> VlanStack {
+    let z: VlanHeader = VlanHeader.zero()
+    VlanStack { count: 0u8, outer: z, inner: z }
+}
+
+/// Construct a single-tag `VlanStack`.
+@inline(always)
+pub fn VlanStack.single(tag: VlanHeader) -> VlanStack {
+    VlanStack { count: 1u8, outer: tag, inner: VlanHeader.zero() }
+}
+
+/// Construct a double-tag (QinQ) `VlanStack`.
+@inline(always)
+pub fn VlanStack.double(outer: VlanHeader, inner: VlanHeader) -> VlanStack {
+    VlanStack { count: 2u8, outer, inner }
+}
+
+/// Number of VLAN tags in the stack (`0`, `1`, or `2`).
+@inline(always)
+pub fn VlanStack.len(s: VlanStack) -> u64 {
+    s.count.to_u64()
+}
+
+/// Outer VLAN ID if at least one tag is present.
+@inline(always)
+pub fn VlanStack.outer_vid(s: VlanStack) -> Option<u16> {
+    if s.count >= 1u8 { .Some(s.outer.vid) } else { .None }
+}
+
+/// Inner VLAN ID if two tags are present.
+@inline(always)
+pub fn VlanStack.inner_vid(s: VlanStack) -> Option<u16> {
+    if s.count >= 2u8 { .Some(s.inner.vid) } else { .None }
+}
+
+/// Returns `true` if `ethertype` identifies an 802.1Q / 802.1ad / legacy QinQ VLAN tag.
+@inline(always)
+pub fn is_vlan_ethertype(ethertype: u16) -> bool {
+    ethertype == ETHERTYPE_VLAN || ethertype == ETHERTYPE_QINQ || ethertype == ETHERTYPE_VLAN_DOUBLE
+}
+
+/// Decoded ARP packet (RFC 826, IPv4-over-Ethernet).
+@derive(Copy, Eq, Show)
+pub struct ArpPacket {
+    /// Hardware type (`1` = Ethernet).
+    pub htype: u16,
+    /// Protocol type (`0x0800` = IPv4).
+    pub ptype: u16,
+    /// Hardware address length (`6` for Ethernet).
+    pub hlen: u8,
+    /// Protocol address length (`4` for IPv4).
+    pub plen: u8,
+    /// Operation (`1` = Request, `2` = Reply).
+    pub oper: u16,
+    /// Sender hardware (MAC) address.
+    pub sha: [u8; 6],
+    /// Sender protocol (IPv4) address.
+    pub spa: [u8; 4],
+    /// Target hardware (MAC) address.
+    pub tha: [u8; 6],
+    /// Target protocol (IPv4) address.
+    pub tpa: [u8; 4],
+}
+
+/// Returns `true` if this ARP packet is an ARP Request (`oper == 1`).
+@inline(always)
+pub fn ArpPacket.is_request(a: ArpPacket) -> bool {
+    a.oper == ARP_OPER_REQUEST
+}
+
+/// Returns `true` if this ARP packet is an ARP Reply (`oper == 2`).
+@inline(always)
+pub fn ArpPacket.is_reply(a: ArpPacket) -> bool {
+    a.oper == ARP_OPER_REPLY
+}
+
+/// Construct an Ethernet+IPv4 ARP Request packet.
+pub fn ArpPacket.request(sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) -> ArpPacket {
+    ArpPacket {
+        htype: ARP_HTYPE_ETHERNET,
+        ptype: ETHERTYPE_IPV4,
+        hlen: 6u8,
+        plen: 4u8,
+        oper: ARP_OPER_REQUEST,
+        sha,
+        spa,
+        tha: [0u8; 6],
+        tpa,
+    }
+}
+
+/// Construct an Ethernet+IPv4 ARP Reply packet.
+pub fn ArpPacket.reply(sha: [u8; 6], spa: [u8; 4], tha: [u8; 6], tpa: [u8; 4]) -> ArpPacket {
+    ArpPacket {
+        htype: ARP_HTYPE_ETHERNET,
+        ptype: ETHERTYPE_IPV4,
+        hlen: 6u8,
+        plen: 4u8,
+        oper: ARP_OPER_REPLY,
+        sha,
+        spa,
+        tha,
+        tpa,
+    }
+}
+
+/// Parse an Ethernet II header starting at `off` in `buf`. Zero allocations.
+@inline(always)
+@overflow(wrap)
+pub fn parse_ethernet2(buf: [u8], off: u64) -> Ethernet2Header fails { ParseError } {
+    let n: u64 = buf.len()
+    if off > n || n - off < ETHERNET2_HEADER_LEN {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Ethernet2, needed: ETHERNET2_HEADER_LEN, actual }
+    }
+    let dst_mac: [u8; 6] = [
+        buf[off],
+        buf[off + 1u64],
+        buf[off + 2u64],
+        buf[off + 3u64],
+        buf[off + 4u64],
+        buf[off + 5u64],
+    ]
+    let src_mac: [u8; 6] = [
+        buf[off + 6u64],
+        buf[off + 7u64],
+        buf[off + 8u64],
+        buf[off + 9u64],
+        buf[off + 10u64],
+        buf[off + 11u64],
+    ]
+    let ethertype: u16 = std.bytes.load_u16_be(buf, off + 12u64)
+    Ethernet2Header { dst_mac, src_mac, ethertype }
+}
+
+/// Parse a single 4-byte 802.1Q / 802.1ad VLAN tag starting at `off` in `buf`. Zero allocations.
+@inline(always)
+@overflow(wrap)
+pub fn parse_vlan(buf: [u8], off: u64, tpid: u16) -> VlanHeader fails { ParseError } {
+    let n: u64 = buf.len()
+    if off > n || n - off < VLAN_HEADER_LEN {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Vlan, needed: VLAN_HEADER_LEN, actual }
+    }
+    let tci: u16 = std.bytes.load_u16_be(buf, off)
+    let pcp: u8 = (tci >> 13u16).to_u8()
+    let dei: bool = (tci & 0x1000u16) != 0u16
+    let vid: u16 = tci & 0x0FFFu16
+    let ethertype: u16 = std.bytes.load_u16_be(buf, off + 2u64)
+    VlanHeader { tpid, pcp, dei, vid, ethertype }
+}
+
+/// Parse an ARP packet starting at `off` in `buf` (`avail` bytes available). Zero allocations.
+/// Supports Ethernet+IPv4 (`hlen == 6`, `plen == 4`, 28 bytes); validates header & length fields.
+@inline
+@overflow(wrap)
+pub fn parse_arp(buf: [u8], off: u64, avail: u64) -> ArpPacket fails { ParseError } {
+    if avail < 8u64 || off > buf.len() || avail > buf.len() - off {
+        fail .Truncated { layer: .Arp, needed: 8u64, actual: avail }
+    }
+    let htype: u16 = std.bytes.load_u16_be(buf, off)
+    let ptype: u16 = std.bytes.load_u16_be(buf, off + 2u64)
+    let hlen: u8 = buf[off + 4u64]
+    let plen: u8 = buf[off + 5u64]
+    let oper: u16 = std.bytes.load_u16_be(buf, off + 6u64)
+    let min_len: u64 = 8u64 + hlen.to_u64() * 2u64 + plen.to_u64() * 2u64
+    if avail < min_len {
+        fail .Truncated { layer: .Arp, needed: min_len, actual: avail }
+    }
+    if hlen != 6u8 || plen != 4u8 {
+        fail .InvalidArpHeader
+    }
+    let sha: [u8; 6] = [
+        buf[off + 8u64],
+        buf[off + 9u64],
+        buf[off + 10u64],
+        buf[off + 11u64],
+        buf[off + 12u64],
+        buf[off + 13u64],
+    ]
+    let spa: [u8; 4] = [
+        buf[off + 14u64],
+        buf[off + 15u64],
+        buf[off + 16u64],
+        buf[off + 17u64],
+    ]
+    let tha: [u8; 6] = [
+        buf[off + 18u64],
+        buf[off + 19u64],
+        buf[off + 20u64],
+        buf[off + 21u64],
+        buf[off + 22u64],
+        buf[off + 23u64],
+    ]
+    let tpa: [u8; 4] = [
+        buf[off + 24u64],
+        buf[off + 25u64],
+        buf[off + 26u64],
+        buf[off + 27u64],
+    ]
+    ArpPacket { htype, ptype, hlen, plen, oper, sha, spa, tha, tpa }
+}
+
+/// Serialize an Ethernet II header into `out`.
+pub fn Ethernet2Header.write_to(h: Ethernet2Header, mut out: std.bytes.Bytes) {
+    out.push_bytes(h.dst_mac)
+    out.push_bytes(h.src_mac)
+    out.push_u16_be(h.ethertype)
+}
+
+/// Serialize a 4-byte VLAN tag (TCI + inner EtherType) into `out`.
+/// The preceding TPID is written by the outer Ethernet II or outer VLAN header.
+pub fn VlanHeader.write_to(v: VlanHeader, mut out: std.bytes.Bytes) {
+    let dei_bit: u16 = if v.dei { 0x1000u16 } else { 0u16 }
+    let tci: u16 = (((v.pcp & 0x07u8).to_u16()) << 13u16) | dei_bit | (v.vid & 0x0FFFu16)
+    out.push_u16_be(tci)
+    out.push_u16_be(v.ethertype)
+}
+
+/// Serialize an Ethernet+IPv4 ARP packet (28 bytes) into `out`.
+pub fn ArpPacket.write_to(a: ArpPacket, mut out: std.bytes.Bytes) {
+    out.push_u16_be(a.htype)
+    out.push_u16_be(a.ptype)
+    out.push_byte(a.hlen)
+    out.push_byte(a.plen)
+    out.push_u16_be(a.oper)
+    out.push_bytes(a.sha)
+    out.push_bytes(a.spa)
+    out.push_bytes(a.tha)
+    out.push_bytes(a.tpa)
+}

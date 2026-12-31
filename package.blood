@@ -1,0 +1,12 @@
+/// Pure Blood PCAP & PCAPNG streaming reader/writer plus zero-copy network packet dissector
+/// and builder for Ethernet II, 802.1Q/802.1ad VLAN (QinQ), ARP, IPv4 (with options + RFC 1071
+/// checksum), IPv6 (with chained extension headers), TCP (with options + pseudo-header checksum),
+/// UDP (with pseudo-header checksum), and ICMPv4/ICMPv6.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, compatible with
+/// native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "pcap_ether"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,664 @@
+/// Transport-layer zero-copy parsers, option cursors, serializers, and pseudo-header checksums:
+/// TCP (RFC 793 / 7323 / 2018), UDP (RFC 768), ICMPv4 (RFC 792), and ICMPv6 (RFC 4443 / 4861).
+namespace pcap_ether
+
+/// Minimum TCP header length in bytes (`20`).
+pub const TCP_MIN_HEADER_LEN: u64 = 20u64
+/// Fixed UDP header length in bytes (`8`).
+pub const UDP_HEADER_LEN: u64 = 8u64
+/// Minimum ICMPv4/ICMPv6 header length in bytes (`8`).
+pub const ICMP_MIN_HEADER_LEN: u64 = 8u64
+/// Fixed ICMPv4 Timestamp / Timestamp Reply length in bytes (`20`).
+pub const ICMPV4_TIMESTAMP_LEN: u64 = 20u64
+
+// --- TCP ---
+
+/// Decoded TCP header (RFC 793 + ECN NS/CWR/ECE flags). Options stay zero-copy in `options`.
+@derive(Copy, Eq, Show)
+pub struct TcpHeader {
+    /// Source port.
+    pub src_port: u16,
+    /// Destination port.
+    pub dst_port: u16,
+    /// Sequence number.
+    pub seq: u32,
+    /// Acknowledgment number.
+    pub ack: u32,
+    /// Data offset in 32-bit words (`5..=15`, i.e., `20..=60` bytes).
+    pub data_offset: u8,
+    /// 9-bit flags field (`NS` bit 8 .. `FIN` bit 0).
+    pub flags: u16,
+    /// Receive window size.
+    pub window_size: u16,
+    /// TCP checksum stored in the packet.
+    pub checksum: u16,
+    /// Urgent pointer.
+    pub urgent_ptr: u16,
+    /// Byte range of TCP header options (empty when `data_offset == 5`).
+    pub options: PayloadRange,
+}
+
+/// TCP header length in bytes (`data_offset * 4`).
+@inline(always)
+pub fn TcpHeader.header_len(h: TcpHeader) -> u64 {
+    h.data_offset.to_u64() * 4u64
+}
+
+/// ECN-nonce concealment protection flag (`NS`).
+@inline(always)
+pub fn TcpHeader.ns(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_NS) != 0u16 }
+/// Congestion Window Reduced flag (`CWR`).
+@inline(always)
+pub fn TcpHeader.cwr(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_CWR) != 0u16 }
+/// ECN-Echo flag (`ECE`).
+@inline(always)
+pub fn TcpHeader.ece(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_ECE) != 0u16 }
+/// Urgent pointer significant flag (`URG`).
+@inline(always)
+pub fn TcpHeader.urg(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_URG) != 0u16 }
+/// Acknowledgment significant flag (`ACK`).
+@inline(always)
+pub fn TcpHeader.ack_flag(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_ACK) != 0u16 }
+/// Push function flag (`PSH`).
+@inline(always)
+pub fn TcpHeader.psh(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_PSH) != 0u16 }
+/// Reset connection flag (`RST`).
+@inline(always)
+pub fn TcpHeader.rst(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_RST) != 0u16 }
+/// Synchronize sequence numbers flag (`SYN`).
+@inline(always)
+pub fn TcpHeader.syn(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_SYN) != 0u16 }
+/// No more data from sender flag (`FIN`).
+@inline(always)
+pub fn TcpHeader.fin(h: TcpHeader) -> bool { (h.flags & TCP_FLAG_FIN) != 0u16 }
+
+/// Parse a TCP header starting at `off` in `frame` (`avail` bytes available). Zero allocations.
+@inline
+@overflow(wrap)
+pub fn parse_tcp(frame: [u8], off: u64, avail: u64) -> (TcpHeader, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Tcp, needed: TCP_MIN_HEADER_LEN, actual }
+    }
+    if avail < TCP_MIN_HEADER_LEN {
+        fail .Truncated { layer: .Tcp, needed: TCP_MIN_HEADER_LEN, actual: avail }
+    }
+    let data_offset: u8 = frame[off + 12u64] >> 4u8
+    if data_offset < 5u8 {
+        fail .InvalidTcpDataOffset { data_offset }
+    }
+    let header_len: u64 = data_offset.to_u64() << 2u64
+    if avail < header_len {
+        fail .Truncated { layer: .Tcp, needed: header_len, actual: avail }
+    }
+    let src_port: u16 = std.bytes.load_u16_be(frame, off)
+    let dst_port: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let seq: u32 = std.bytes.load_u32_be(frame, off + 4u64)
+    let ack: u32 = std.bytes.load_u32_be(frame, off + 8u64)
+    let flags: u16 = std.bytes.load_u16_be(frame, off + 12u64) & 0x01FFu16
+    let window_size: u16 = std.bytes.load_u16_be(frame, off + 14u64)
+    let checksum: u16 = std.bytes.load_u16_be(frame, off + 16u64)
+    let urgent_ptr: u16 = std.bytes.load_u16_be(frame, off + 18u64)
+
+    let hdr: TcpHeader = TcpHeader {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        data_offset,
+        flags,
+        window_size,
+        checksum,
+        urgent_ptr,
+        options: PayloadRange { start: off + TCP_MIN_HEADER_LEN, len: header_len - TCP_MIN_HEADER_LEN },
+    }
+    (hdr, PayloadRange { start: off + header_len, len: avail - header_len })
+}
+
+// --- TCP Options zero-alloc cursor ---
+
+/// A single TCP SACK block `(left_edge, right_edge)` (RFC 2018).
+@derive(Copy, Eq, Show)
+pub struct TcpSackBlock {
+    pub left_edge: u32,
+    pub right_edge: u32,
+}
+
+/// Decoded TCP header option element. Zero heap allocations.
+@derive(Copy, Eq, Show)
+pub enum TcpOption {
+    /// Kind `0`: End of Option List (`EOL`).
+    EndOfList,
+    /// Kind `1`: No-Operation (`NOP`).
+    Noop,
+    /// Kind `2`, len `4`: Maximum Segment Size (`MSS`).
+    Mss(u16),
+    /// Kind `3`, len `3`: Window Scale shift count (RFC 7323).
+    WindowScale(u8),
+    /// Kind `4`, len `2`: SACK Permitted (RFC 2018).
+    SackPermitted,
+    /// Kind `5`, len `10 | 18 | 26 | 34`: Selective Acknowledgment blocks (`1..=4` blocks).
+    Sack { count: u8, b0: TcpSackBlock, b1: TcpSackBlock, b2: TcpSackBlock, b3: TcpSackBlock },
+    /// Kind `8`, len `10`: Timestamps (`TSval`, `TSecr`, RFC 7323).
+    Timestamp { ts_val: u32, ts_ecr: u32 },
+    /// Any other TLV TCP option with its raw value range (excluding kind & length bytes).
+    Unknown { kind: u8, data: PayloadRange },
+}
+
+/// Zero-allocation cursor iterating TCP options over a `PayloadRange` in `frame`.
+@derive(Copy, Eq, Show)
+pub struct TcpOptionsCursor {
+    pub pos: u64,
+    pub end: u64,
+    pub done: bool,
+}
+
+/// Construct a TCP options cursor from a `PayloadRange` (e.g., `tcp.options`).
+@inline(always)
+pub fn TcpOptionsCursor.new(range: PayloadRange) -> TcpOptionsCursor {
+    TcpOptionsCursor { pos: range.start, end: range.end(), done: false }
+}
+
+/// Read the next TCP option from `frame`, returning `.None` at `EOL` or end of options.
+@inline
+@overflow(wrap)
+pub fn TcpOptionsCursor.next(mut c: TcpOptionsCursor, frame: [u8]) -> Option<TcpOption> fails { ParseError } {
+    if c.done || c.pos >= c.end {
+        c.done = true
+        return .None
+    }
+    let kind: u8 = frame[c.pos]
+    if kind == 0u8 {
+        c.pos = c.pos + 1u64
+        c.done = true
+        return .Some(.EndOfList)
+    }
+    if kind == 1u8 {
+        c.pos = c.pos + 1u64
+        return .Some(.Noop)
+    }
+    let rem: u64 = c.end - c.pos
+    if rem < 2u64 {
+        fail .InvalidTcpOption { kind, len: 0u8 }
+    }
+    let opt_len: u8 = frame[c.pos + 1u64]
+    let opt_len_u64: u64 = opt_len.to_u64()
+    if opt_len < 2u8 || opt_len_u64 > rem {
+        fail .InvalidTcpOption { kind, len: opt_len }
+    }
+    let start: u64 = c.pos
+    c.pos = start + opt_len_u64
+
+    if kind == 2u8 {
+        if opt_len != 4u8 {
+            fail .InvalidTcpOption { kind, len: opt_len }
+        }
+        return .Some(.Mss(std.bytes.load_u16_be(frame, start + 2u64)))
+    }
+    if kind == 3u8 {
+        if opt_len != 3u8 {
+            fail .InvalidTcpOption { kind, len: opt_len }
+        }
+        return .Some(.WindowScale(frame[start + 2u64]))
+    }
+    if kind == 4u8 {
+        if opt_len != 2u8 {
+            fail .InvalidTcpOption { kind, len: opt_len }
+        }
+        return .Some(.SackPermitted)
+    }
+    if kind == 5u8 {
+        let body_len: u8 = opt_len - 2u8
+        if body_len == 0u8 || (body_len & 7u8) != 0u8 || body_len > 32u8 {
+            fail .InvalidTcpOption { kind, len: opt_len }
+        }
+        let count: u8 = body_len >> 3u8
+        let z: TcpSackBlock = TcpSackBlock { left_edge: 0u32, right_edge: 0u32 }
+        let b0: TcpSackBlock = TcpSackBlock {
+            left_edge: std.bytes.load_u32_be(frame, start + 2u64),
+            right_edge: std.bytes.load_u32_be(frame, start + 6u64),
+        }
+        let b1: TcpSackBlock = if count >= 2u8 {
+            TcpSackBlock {
+                left_edge: std.bytes.load_u32_be(frame, start + 10u64),
+                right_edge: std.bytes.load_u32_be(frame, start + 14u64),
+            }
+        } else { z }
+        let b2: TcpSackBlock = if count >= 3u8 {
+            TcpSackBlock {
+                left_edge: std.bytes.load_u32_be(frame, start + 18u64),
+                right_edge: std.bytes.load_u32_be(frame, start + 22u64),
+            }
+        } else { z }
+        let b3: TcpSackBlock = if count >= 4u8 {
+            TcpSackBlock {
+                left_edge: std.bytes.load_u32_be(frame, start + 26u64),
+                right_edge: std.bytes.load_u32_be(frame, start + 30u64),
+            }
+        } else { z }
+        return .Some(.Sack { count, b0, b1, b2, b3 })
+    }
+    if kind == 8u8 {
+        if opt_len != 10u8 {
+            fail .InvalidTcpOption { kind, len: opt_len }
+        }
+        let ts_val: u32 = std.bytes.load_u32_be(frame, start + 2u64)
+        let ts_ecr: u32 = std.bytes.load_u32_be(frame, start + 6u64)
+        return .Some(.Timestamp { ts_val, ts_ecr })
+    }
+
+    .Some(.Unknown { kind, data: PayloadRange { start: start + 2u64, len: opt_len_u64 - 2u64 } })
+}
+
+// --- UDP ---
+
+/// Decoded UDP header (8 bytes, RFC 768).
+@derive(Copy, Eq, Show)
+pub struct UdpHeader {
+    /// Source port (`0` if unused).
+    pub src_port: u16,
+    /// Destination port.
+    pub dst_port: u16,
+    /// UDP header + payload length in bytes (`0` indicates jumbogram / use outer length).
+    pub length: u16,
+    /// UDP checksum (`0` means optional/omitted over IPv4; invalid over IPv6).
+    pub checksum: u16,
+}
+
+/// Parse a UDP header starting at `off` in `frame` (`avail` bytes available). Zero allocations.
+/// Matches `etherparse::UdpSlice::from_slice`: `length == 0` falls back to `avail`; otherwise
+/// requires `8 <= length <= avail`.
+@inline
+@overflow(wrap)
+pub fn parse_udp(frame: [u8], off: u64, avail: u64) -> (UdpHeader, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Udp, needed: UDP_HEADER_LEN, actual }
+    }
+    if avail < UDP_HEADER_LEN {
+        fail .Truncated { layer: .Udp, needed: UDP_HEADER_LEN, actual: avail }
+    }
+    let src_port: u16 = std.bytes.load_u16_be(frame, off)
+    let dst_port: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let length: u16 = std.bytes.load_u16_be(frame, off + 4u64)
+    let checksum: u16 = std.bytes.load_u16_be(frame, off + 6u64)
+
+    let eff_len: u64 = if length == 0u16 {
+        avail
+    } else {
+        let l: u64 = length.to_u64()
+        if l > avail {
+            fail .Truncated { layer: .Udp, needed: l, actual: avail }
+        }
+        if l < UDP_HEADER_LEN {
+            fail .InvalidUdpLength { length }
+        }
+        l
+    }
+
+    let hdr: UdpHeader = UdpHeader { src_port, dst_port, length, checksum }
+    (hdr, PayloadRange { start: off + UDP_HEADER_LEN, len: eff_len - UDP_HEADER_LEN })
+}
+
+// --- ICMPv4 (RFC 792) ---
+
+/// High-level classification of an ICMPv4 message type.
+@derive(Copy, Eq, Show)
+pub enum Icmpv4Kind {
+    EchoReply,
+    DestUnreachable,
+    Redirect,
+    EchoRequest,
+    TimeExceeded,
+    ParameterProblem,
+    TimestampRequest,
+    TimestampReply,
+    Other,
+}
+
+/// Decoded ICMPv4 header (8 bytes base: `type`, `code`, `checksum`, 4-byte `rest`).
+@derive(Copy, Eq, Show)
+pub struct Icmpv4Header {
+    pub icmp_type: u8,
+    pub code: u8,
+    pub checksum: u16,
+    /// Bytes 4..8 of the ICMPv4 header (Echo id+seq, Next-Hop MTU, Gateway IP, etc.).
+    pub rest: [u8; 4],
+}
+
+/// Echo Request/Reply identifier (`rest[0..2]` big-endian).
+@inline(always)
+pub fn Icmpv4Header.echo_id(h: Icmpv4Header) -> u16 {
+    (h.rest[0].to_u16() << 8u16) | h.rest[1].to_u16()
+}
+
+/// Echo Request/Reply sequence number (`rest[2..4]` big-endian).
+@inline(always)
+pub fn Icmpv4Header.echo_seq(h: Icmpv4Header) -> u16 {
+    (h.rest[2].to_u16() << 8u16) | h.rest[3].to_u16()
+}
+
+/// Next-Hop MTU for Destination Unreachable / Fragmentation Needed (`type == 3, code == 4`).
+@inline(always)
+pub fn Icmpv4Header.next_hop_mtu(h: Icmpv4Header) -> u16 {
+    (h.rest[2].to_u16() << 8u16) | h.rest[3].to_u16()
+}
+
+/// Classify the ICMPv4 message type.
+@inline
+pub fn Icmpv4Header.kind(h: Icmpv4Header) -> Icmpv4Kind {
+    match h.icmp_type {
+        0u8 => .EchoReply,
+        3u8 => .DestUnreachable,
+        5u8 => .Redirect,
+        8u8 => .EchoRequest,
+        11u8 => .TimeExceeded,
+        12u8 => .ParameterProblem,
+        13u8 => .TimestampRequest,
+        14u8 => .TimestampReply,
+        _ => .Other,
+    }
+}
+
+/// Parse an ICMPv4 header starting at `off` in `frame` (`avail` bytes available). Zero allocations.
+/// Matches `etherparse::Icmpv4Slice::from_slice` including Timestamp (13/14, code 0) length == 20.
+@inline
+@overflow(wrap)
+pub fn parse_icmpv4(frame: [u8], off: u64, avail: u64) -> (Icmpv4Header, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Icmpv4, needed: ICMP_MIN_HEADER_LEN, actual }
+    }
+    if avail < ICMP_MIN_HEADER_LEN {
+        fail .Truncated { layer: .Icmpv4, needed: ICMP_MIN_HEADER_LEN, actual: avail }
+    }
+    let icmp_type: u8 = frame[off]
+    let code: u8 = frame[off + 1u64]
+    let checksum: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let rest: [u8; 4] = [
+        frame[off + 4u64],
+        frame[off + 5u64],
+        frame[off + 6u64],
+        frame[off + 7u64],
+    ]
+    let hdr_len: u64 = if (icmp_type == 13u8 || icmp_type == 14u8) && code == 0u8 {
+        if avail != ICMPV4_TIMESTAMP_LEN {
+            fail .Truncated { layer: .Icmpv4, needed: ICMPV4_TIMESTAMP_LEN, actual: avail }
+        }
+        ICMPV4_TIMESTAMP_LEN
+    } else {
+        ICMP_MIN_HEADER_LEN
+    }
+    let hdr: Icmpv4Header = Icmpv4Header { icmp_type, code, checksum, rest }
+    (hdr, PayloadRange { start: off + hdr_len, len: avail - hdr_len })
+}
+
+// --- ICMPv6 (RFC 4443 / RFC 4861) ---
+
+/// High-level classification of an ICMPv6 message type.
+@derive(Copy, Eq, Show)
+pub enum Icmpv6Kind {
+    DestUnreachable,
+    PacketTooBig,
+    TimeExceeded,
+    ParameterProblem,
+    EchoRequest,
+    EchoReply,
+    RouterSolicitation,
+    RouterAdvertisement,
+    NeighborSolicitation,
+    NeighborAdvertisement,
+    Redirect,
+    Other,
+}
+
+/// Decoded ICMPv6 header (8 bytes base: `type`, `code`, `checksum`, 4-byte `rest`).
+@derive(Copy, Eq, Show)
+pub struct Icmpv6Header {
+    pub icmp_type: u8,
+    pub code: u8,
+    pub checksum: u16,
+    /// Bytes 4..8 of the ICMPv6 header (Echo id+seq, PacketTooBig MTU, NDP flags, etc.).
+    pub rest: [u8; 4],
+}
+
+/// Echo Request/Reply identifier (`rest[0..2]` big-endian).
+@inline(always)
+pub fn Icmpv6Header.echo_id(h: Icmpv6Header) -> u16 {
+    (h.rest[0].to_u16() << 8u16) | h.rest[1].to_u16()
+}
+
+/// Echo Request/Reply sequence number (`rest[2..4]` big-endian).
+@inline(always)
+pub fn Icmpv6Header.echo_seq(h: Icmpv6Header) -> u16 {
+    (h.rest[2].to_u16() << 8u16) | h.rest[3].to_u16()
+}
+
+/// 32-bit MTU field for Packet Too Big (`type == 2`, big-endian `rest[0..4]`).
+@inline(always)
+pub fn Icmpv6Header.mtu(h: Icmpv6Header) -> u32 {
+    (h.rest[0].to_u32() << 24u32)
+        | (h.rest[1].to_u32() << 16u32)
+        | (h.rest[2].to_u32() << 8u32)
+        | h.rest[3].to_u32()
+}
+
+/// Neighbor Advertisement Router (`R`) flag (`rest[0] & 0x80`, RFC 4861 §4.4).
+@inline(always)
+pub fn Icmpv6Header.na_router(h: Icmpv6Header) -> bool { (h.rest[0] & 0x80u8) != 0u8 }
+/// Neighbor Advertisement Solicited (`S`) flag (`rest[0] & 0x40`, RFC 4861 §4.4).
+@inline(always)
+pub fn Icmpv6Header.na_solicited(h: Icmpv6Header) -> bool { (h.rest[0] & 0x40u8) != 0u8 }
+/// Neighbor Advertisement Override (`O`) flag (`rest[0] & 0x20`, RFC 4861 §4.4).
+@inline(always)
+pub fn Icmpv6Header.na_override(h: Icmpv6Header) -> bool { (h.rest[0] & 0x20u8) != 0u8 }
+
+/// Classify the ICMPv6 message type.
+@inline
+pub fn Icmpv6Header.kind(h: Icmpv6Header) -> Icmpv6Kind {
+    match h.icmp_type {
+        1u8 => .DestUnreachable,
+        2u8 => .PacketTooBig,
+        3u8 => .TimeExceeded,
+        4u8 => .ParameterProblem,
+        128u8 => .EchoRequest,
+        129u8 => .EchoReply,
+        133u8 => .RouterSolicitation,
+        134u8 => .RouterAdvertisement,
+        135u8 => .NeighborSolicitation,
+        136u8 => .NeighborAdvertisement,
+        137u8 => .Redirect,
+        _ => .Other,
+    }
+}
+
+/// Parse an ICMPv6 header starting at `off` in `frame` (`avail` bytes available). Zero allocations.
+@inline
+@overflow(wrap)
+pub fn parse_icmpv6(frame: [u8], off: u64, avail: u64) -> (Icmpv6Header, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Icmpv6, needed: ICMP_MIN_HEADER_LEN, actual }
+    }
+    if avail < ICMP_MIN_HEADER_LEN {
+        fail .Truncated { layer: .Icmpv6, needed: ICMP_MIN_HEADER_LEN, actual: avail }
+    }
+    let icmp_type: u8 = frame[off]
+    let code: u8 = frame[off + 1u64]
+    let checksum: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let rest: [u8; 4] = [
+        frame[off + 4u64],
+        frame[off + 5u64],
+        frame[off + 6u64],
+        frame[off + 7u64],
+    ]
+    let hdr: Icmpv6Header = Icmpv6Header { icmp_type, code, checksum, rest }
+    (hdr, PayloadRange { start: off + ICMP_MIN_HEADER_LEN, len: avail - ICMP_MIN_HEADER_LEN })
+}
+
+// --- Transport checksum computation & verification ---
+
+/// Compute the TCP checksum over IPv4 (`segment` = full TCP header + payload; bytes 16..18 ignored).
+@inline
+@overflow(wrap)
+pub fn tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], segment: [u8]) -> u16 {
+    let n: u64 = segment.len()
+    if n < TCP_MIN_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    let acc: ChecksumAcc = ipv4_pseudo_header_sum(src, dst, IP_PROTO_TCP, n.to_u16())
+        .add_range(segment, 0u64, 16u64)
+        .add_range(segment, 18u64, n - 18u64)
+    acc.finish()
+}
+
+/// Compute the TCP checksum over IPv6 (`segment` = full TCP header + payload; bytes 16..18 ignored).
+@inline
+@overflow(wrap)
+pub fn tcp_checksum_ipv6(src: [u8; 16], dst: [u8; 16], segment: [u8]) -> u16 {
+    let n: u64 = segment.len()
+    if n < TCP_MIN_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    let acc: ChecksumAcc = ipv6_pseudo_header_sum(src, dst, IP_PROTO_TCP, n.to_u32())
+        .add_range(segment, 0u64, 16u64)
+        .add_range(segment, 18u64, n - 18u64)
+    acc.finish()
+}
+
+/// Verify the TCP checksum over IPv4 (`segment` includes its stored checksum at bytes 16..18).
+@inline
+pub fn verify_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], segment: [u8]) -> bool {
+    let n: u64 = segment.len()
+    if n < TCP_MIN_HEADER_LEN || n > 65535u64 {
+        return false
+    }
+    ipv4_pseudo_header_sum(src, dst, IP_PROTO_TCP, n.to_u16())
+        .add_slice(segment)
+        .finish() == 0u16
+}
+
+/// Verify the TCP checksum over IPv6 (`segment` includes its stored checksum at bytes 16..18).
+@inline
+pub fn verify_tcp_checksum_ipv6(src: [u8; 16], dst: [u8; 16], segment: [u8]) -> bool {
+    let n: u64 = segment.len()
+    if n < TCP_MIN_HEADER_LEN {
+        return false
+    }
+    ipv6_pseudo_header_sum(src, dst, IP_PROTO_TCP, n.to_u32())
+        .add_slice(segment)
+        .finish() == 0u16
+}
+
+/// Compute the UDP checksum over IPv4 (`datagram` = full UDP header + payload; bytes 6..8 ignored).
+/// A computed zero is encoded as `0xFFFF` per RFC 768.
+@inline
+@overflow(wrap)
+pub fn udp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], datagram: [u8]) -> u16 {
+    let n: u64 = datagram.len()
+    if n < UDP_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    let acc: ChecksumAcc = ipv4_pseudo_header_sum(src, dst, IP_PROTO_UDP, n.to_u16())
+        .add_range(datagram, 0u64, 6u64)
+        .add_range(datagram, 8u64, n - 8u64)
+    acc.finish_nonzero()
+}
+
+/// Compute the UDP checksum over IPv6 (`datagram` = full UDP header + payload; bytes 6..8 ignored).
+/// A computed zero is encoded as `0xFFFF` per RFC 8200 §8.1.
+@inline
+@overflow(wrap)
+pub fn udp_checksum_ipv6(src: [u8; 16], dst: [u8; 16], datagram: [u8]) -> u16 {
+    let n: u64 = datagram.len()
+    if n < UDP_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    let acc: ChecksumAcc = ipv6_pseudo_header_sum(src, dst, IP_PROTO_UDP, n.to_u32())
+        .add_range(datagram, 0u64, 6u64)
+        .add_range(datagram, 8u64, n - 8u64)
+    acc.finish_nonzero()
+}
+
+/// Verify the UDP checksum over IPv4. Returns `true` if checksum is `0` (omitted per RFC 768) or valid.
+@inline
+pub fn verify_udp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], datagram: [u8]) -> bool {
+    let n: u64 = datagram.len()
+    if n < UDP_HEADER_LEN || n > 65535u64 {
+        return false
+    }
+    if std.bytes.load_u16_be(datagram, 6u64) == 0u16 {
+        return true
+    }
+    ipv4_pseudo_header_sum(src, dst, IP_PROTO_UDP, n.to_u16())
+        .add_slice(datagram)
+        .finish() == 0u16
+}
+
+/// Verify the UDP checksum over IPv6. A `0` checksum is rejected per RFC 8200 §8.1.
+@inline
+pub fn verify_udp_checksum_ipv6(src: [u8; 16], dst: [u8; 16], datagram: [u8]) -> bool {
+    let n: u64 = datagram.len()
+    if n < UDP_HEADER_LEN {
+        return false
+    }
+    if std.bytes.load_u16_be(datagram, 6u64) == 0u16 {
+        return false
+    }
+    ipv6_pseudo_header_sum(src, dst, IP_PROTO_UDP, n.to_u32())
+        .add_slice(datagram)
+        .finish() == 0u16
+}
+
+/// Compute the ICMPv4 checksum (`packet` = full ICMPv4 header + payload; bytes 2..4 ignored).
+@inline
+@overflow(wrap)
+pub fn icmpv4_checksum(packet: [u8]) -> u16 {
+    let n: u64 = packet.len()
+    if n < ICMP_MIN_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    ChecksumAcc.new()
+        .add_range(packet, 0u64, 2u64)
+        .add_range(packet, 4u64, n - 4u64)
+        .finish()
+}
+
+/// Verify the ICMPv4 checksum (`packet` includes its stored checksum at bytes 2..4).
+@inline
+pub fn verify_icmpv4_checksum(packet: [u8]) -> bool {
+    if packet.len() < ICMP_MIN_HEADER_LEN {
+        return false
+    }
+    verify_internet_checksum(packet)
+}
+
+/// Compute the ICMPv6 checksum with IPv6 pseudo-header (RFC 4443 §2.3; bytes 2..4 ignored).
+@inline
+@overflow(wrap)
+pub fn icmpv6_checksum(src: [u8; 16], dst: [u8; 16], packet: [u8]) -> u16 {
+    let n: u64 = packet.len()
+    if n < ICMP_MIN_HEADER_LEN {
+        return 0xFFFFu16
+    }
+    ipv6_pseudo_header_sum(src, dst, IP_PROTO_ICMPV6, n.to_u32())
+        .add_range(packet, 0u64, 2u64)
+        .add_range(packet, 4u64, n - 4u64)
+        .finish()
+}
+
+/// Verify the ICMPv6 checksum with IPv6 pseudo-header (RFC 4443 §2.3).
+@inline
+pub fn verify_icmpv6_checksum(src: [u8; 16], dst: [u8; 16], packet: [u8]) -> bool {
+    let n: u64 = packet.len()
+    if n < ICMP_MIN_HEADER_LEN {
+        return false
+    }
+    ipv6_pseudo_header_sum(src, dst, IP_PROTO_ICMPV6, n.to_u32())
+        .add_slice(packet)
+        .finish() == 0u16
+}

@@ -1,0 +1,194 @@
+/// Common error types, protocol constants, and zero-copy byte range descriptors for `pcap_ether`.
+namespace pcap_ether
+
+// --- EtherType constants (IEEE 802.3 / IANA) ---
+
+/// IPv4 EtherType (`0x0800`).
+pub const ETHERTYPE_IPV4: u16 = 0x0800u16
+/// ARP EtherType (`0x0806`).
+pub const ETHERTYPE_ARP: u16 = 0x0806u16
+/// IEEE 802.1Q Customer VLAN Tag (`0x8100`).
+pub const ETHERTYPE_VLAN: u16 = 0x8100u16
+/// IPv6 EtherType (`0x86DD`).
+pub const ETHERTYPE_IPV6: u16 = 0x86DDu16
+/// IEEE 802.1ad Service Provider VLAN / QinQ (`0x88A8`).
+pub const ETHERTYPE_QINQ: u16 = 0x88A8u16
+/// Legacy double-tagged VLAN EtherType (`0x9100`).
+pub const ETHERTYPE_VLAN_DOUBLE: u16 = 0x9100u16
+
+// --- IP protocol / Next Header constants (IANA) ---
+
+/// IPv6 Hop-by-Hop Options extension header (`0`).
+pub const IP_PROTO_HOPOPT: u8 = 0u8
+/// Internet Control Message Protocol for IPv4 (`1`).
+pub const IP_PROTO_ICMP: u8 = 1u8
+/// Internet Group Management Protocol (`2`).
+pub const IP_PROTO_IGMP: u8 = 2u8
+/// Transmission Control Protocol (`6`).
+pub const IP_PROTO_TCP: u8 = 6u8
+/// User Datagram Protocol (`17`).
+pub const IP_PROTO_UDP: u8 = 17u8
+/// IPv6 Routing extension header (`43`).
+pub const IP_PROTO_IPV6_ROUTE: u8 = 43u8
+/// IPv6 Fragment extension header (`44`).
+pub const IP_PROTO_IPV6_FRAG: u8 = 44u8
+/// IP Authentication Header (`51`).
+pub const IP_PROTO_AUTH: u8 = 51u8
+/// Internet Control Message Protocol for IPv6 (`58`).
+pub const IP_PROTO_ICMPV6: u8 = 58u8
+/// IPv6 No Next Header (`59`).
+pub const IP_PROTO_IPV6_NONXT: u8 = 59u8
+/// IPv6 Destination Options extension header (`60`).
+pub const IP_PROTO_IPV6_OPTS: u8 = 60u8
+
+// --- ARP constants ---
+
+/// ARP hardware type for Ethernet (`1`).
+pub const ARP_HTYPE_ETHERNET: u16 = 1u16
+/// ARP operation: Request (`1`).
+pub const ARP_OPER_REQUEST: u16 = 1u16
+/// ARP operation: Reply (`2`).
+pub const ARP_OPER_REPLY: u16 = 2u16
+
+// --- TCP flag bitmasks (9 bits matching wire bytes 12..13 masked with `0x01FF`) ---
+
+/// TCP FIN flag (`0x0001`).
+pub const TCP_FLAG_FIN: u16 = 0x0001u16
+/// TCP SYN flag (`0x0002`).
+pub const TCP_FLAG_SYN: u16 = 0x0002u16
+/// TCP RST flag (`0x0004`).
+pub const TCP_FLAG_RST: u16 = 0x0004u16
+/// TCP PSH flag (`0x0008`).
+pub const TCP_FLAG_PSH: u16 = 0x0008u16
+/// TCP ACK flag (`0x0010`).
+pub const TCP_FLAG_ACK: u16 = 0x0010u16
+/// TCP URG flag (`0x0020`).
+pub const TCP_FLAG_URG: u16 = 0x0020u16
+/// TCP ECE flag (`0x0040`).
+pub const TCP_FLAG_ECE: u16 = 0x0040u16
+/// TCP CWR flag (`0x0080`).
+pub const TCP_FLAG_CWR: u16 = 0x0080u16
+/// TCP NS (ECN-nonce) flag (`0x0100`).
+pub const TCP_FLAG_NS: u16 = 0x0100u16
+
+// --- PCAP / PCAPNG Link-Layer Header Types (tcpdump.org / IETF) ---
+
+/// BSD loopback encapsulation (`0`).
+pub const LINKTYPE_NULL: u32 = 0u32
+/// IEEE 802.3 Ethernet (`1`).
+pub const LINKTYPE_ETHERNET: u32 = 1u32
+/// Raw IPv4/IPv6 packet without link header (`101`).
+pub const LINKTYPE_RAW: u32 = 101u32
+/// Linux cooked capture v1 / SLL (`113`).
+pub const LINKTYPE_LINUX_SLL: u32 = 113u32
+/// Raw IPv4 packet (`228`).
+pub const LINKTYPE_IPV4: u32 = 228u32
+/// Raw IPv6 packet (`229`).
+pub const LINKTYPE_IPV6: u32 = 229u32
+
+// --- Safety bounds ---
+
+/// Maximum number of chained IPv6 extension headers walked during dissection (anti-DoS cap).
+pub const MAX_IPV6_EXT_HEADERS: u8 = 16u8
+
+/// Byte-order indicator for PCAP and PCAPNG streams.
+@derive(Copy, Eq, Show)
+pub enum Endian {
+    /// Little-endian multi-byte integers.
+    Little,
+    /// Big-endian (network byte order) multi-byte integers.
+    Big,
+}
+
+/// Zero-copy half-open byte range `[start, start + len)` referencing an input buffer.
+/// All inspection paths return `PayloadRange` instead of allocating `Vec<u8>`.
+@derive(Copy, Eq, Show)
+pub struct PayloadRange {
+    /// Byte offset from the start of the backing buffer.
+    pub start: u64,
+    /// Length in bytes.
+    pub len: u64,
+}
+
+/// Construct an empty `PayloadRange` at offset `0`.
+@inline(always)
+pub fn PayloadRange.empty() -> PayloadRange {
+    PayloadRange { start: 0u64, len: 0u64 }
+}
+
+/// Construct a `PayloadRange` with explicit `start` offset and `len`.
+@inline(always)
+pub fn PayloadRange.new(start: u64, len: u64) -> PayloadRange {
+    PayloadRange { start, len }
+}
+
+/// Exclusive end offset `start + len`.
+@inline(always)
+@overflow(wrap)
+pub fn PayloadRange.end(r: PayloadRange) -> u64 {
+    r.start + r.len
+}
+
+/// Returns `true` when `len == 0`.
+@inline(always)
+pub fn PayloadRange.is_empty(r: PayloadRange) -> bool {
+    r.len == 0u64
+}
+
+/// Protocol or container layer associated with a parse diagnostic.
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Ethernet2,
+    Vlan,
+    Arp,
+    Ipv4,
+    Ipv6,
+    Ipv6Ext,
+    Tcp,
+    Udp,
+    Icmpv4,
+    Icmpv6,
+    Pcap,
+    Pcapng,
+}
+
+/// Structured, allocation-free error type for all packet, PCAP, and PCAPNG codecs.
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    /// Input buffer ended before the minimum required header or payload length.
+    Truncated { layer: Layer, needed: u64, actual: u64 },
+    /// IP version nibble did not match expected value (`4` or `6`).
+    InvalidIpVersion { expected: u8, got: u8 },
+    /// IPv4 Internet Header Length (`IHL`) was smaller than `5` (20 bytes).
+    InvalidIhl { ihl: u8 },
+    /// IPv4 `total_len` was smaller than the IPv4 header length.
+    InvalidTotalLength { total_len: u16, header_len: u16 },
+    /// Malformed IPv6 extension header (e.g., Authentication Header payload_len == 0).
+    InvalidIpv6ExtHeader { next_header: u8 },
+    /// IPv6 Hop-by-Hop Options header appeared after another extension header (RFC 8200 §4.1).
+    HopByHopNotFirst,
+    /// IPv6 extension header chain exceeded `MAX_IPV6_EXT_HEADERS`.
+    TooManyExtHeaders { limit: u8 },
+    /// TCP `data_offset` was smaller than `5` (20 bytes).
+    InvalidTcpDataOffset { data_offset: u8 },
+    /// Malformed TCP option length (`len < 2` or exceeds remaining options buffer).
+    InvalidTcpOption { kind: u8, len: u8 },
+    /// UDP header `length` field was non-zero and smaller than `8` bytes.
+    InvalidUdpLength { length: u16 },
+    /// ARP header had unsupported hardware/protocol address lengths or malformed fields.
+    InvalidArpHeader,
+    /// Unrecognized PCAP global header magic number.
+    InvalidPcapMagic { magic: u32 },
+    /// Invalid or malformed PCAPNG block header or payload length.
+    InvalidPcapngBlock { block_type: u32 },
+    /// PCAPNG trailing block total length did not match the leading block total length.
+    PcapngBlockLengthMismatch { start_len: u32, end_len: u32 },
+    /// PCAPNG Section Header Block byte-order magic was neither `0x1A2B3C4D` nor `0x4D3C2B1A`.
+    InvalidPcapngByteOrderMagic { magic: u32 },
+    /// Unsupported PCAPNG major/minor version.
+    UnsupportedPcapngVersion { major: u16, minor: u16 },
+    /// Payload or option length exceeded protocol field capacity (e.g., `u16` max).
+    PayloadTooLarge { len: u64, max: u64 },
+    /// Builder received more than 2 stacked VLAN tags or invalid layer combination.
+    InvalidBuilderConfig,
+}

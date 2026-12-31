@@ -1,0 +1,660 @@
+/// Fluent pure-Blood network packet builder (`PacketBuilder`) for constructing complete
+/// Ethernet II [+ 1–2 VLAN tags] + (IPv4 | IPv6 [+ extension headers] | ARP) +
+/// (TCP [+ options] | UDP | ICMPv4 | ICMPv6) + payload frames with automatic lengths and
+/// RFC 1071 checksums.
+namespace pcap_ether
+
+/// Encode a slice of `TcpOption` elements into wire bytes padded to a 4-byte boundary.
+pub fn encode_tcp_options(opts: [TcpOption]) -> Vec<u8> fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    for opt in opts {
+        match opt {
+            .EndOfList => out.push_byte(0u8),
+            .Noop => out.push_byte(1u8),
+            .Mss(mss) => {
+                out.push_byte(2u8)
+                out.push_byte(4u8)
+                out.push_u16_be(mss)
+            },
+            .WindowScale(shift) => {
+                out.push_byte(3u8)
+                out.push_byte(3u8)
+                out.push_byte(shift)
+            },
+            .SackPermitted => {
+                out.push_byte(4u8)
+                out.push_byte(2u8)
+            },
+            .Sack { count, b0, b1, b2, b3 } => {
+                if count == 0u8 || count > 4u8 {
+                    fail .InvalidTcpOption { kind: 5u8, len: 0u8 }
+                }
+                let opt_len: u8 = 2u8 + count * 8u8
+                out.push_byte(5u8)
+                out.push_byte(opt_len)
+                out.push_u32_be(b0.left_edge)
+                out.push_u32_be(b0.right_edge)
+                if count >= 2u8 {
+                    out.push_u32_be(b1.left_edge)
+                    out.push_u32_be(b1.right_edge)
+                }
+                if count >= 3u8 {
+                    out.push_u32_be(b2.left_edge)
+                    out.push_u32_be(b2.right_edge)
+                }
+                if count >= 4u8 {
+                    out.push_u32_be(b3.left_edge)
+                    out.push_u32_be(b3.right_edge)
+                }
+            },
+            .Timestamp { ts_val, ts_ecr } => {
+                out.push_byte(8u8)
+                out.push_byte(10u8)
+                out.push_u32_be(ts_val)
+                out.push_u32_be(ts_ecr)
+            },
+            .Unknown { .. } => {
+                fail .InvalidBuilderConfig
+            },
+        }
+    }
+    while (out.len() & 3u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    if out.len() > 40u64 {
+        fail .PayloadTooLarge { len: out.len(), max: 40u64 }
+    }
+    out.into_vec()
+}
+
+/// Internal builder representation of an IPv6 extension header before serialization.
+priv struct BuilderIpv6Ext {
+    pub protocol: u8,
+    pub body: Vec<u8>,
+}
+
+/// Internal builder network-layer configuration.
+priv enum BuilderNet {
+    None,
+    Ipv4 {
+        src: [u8; 4],
+        dst: [u8; 4],
+        ttl: u8,
+        dscp: u8,
+        ecn: u8,
+        identification: u16,
+        dont_fragment: bool,
+        more_fragments: bool,
+        frag_offset: u16,
+        options: Vec<u8>,
+    },
+    Ipv6 {
+        src: [u8; 16],
+        dst: [u8; 16],
+        hop_limit: u8,
+        traffic_class: u8,
+        flow_label: u32,
+        exts: Vec<BuilderIpv6Ext>,
+    },
+    Arp(ArpPacket),
+}
+
+/// Internal builder transport-layer configuration.
+priv enum BuilderTransport {
+    None { protocol: u8 },
+    Tcp {
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u16,
+        window_size: u16,
+        urgent_ptr: u16,
+        options: Vec<u8>,
+    },
+    Udp {
+        src_port: u16,
+        dst_port: u16,
+    },
+    Icmpv4 {
+        icmp_type: u8,
+        code: u8,
+        rest: [u8; 4],
+    },
+    Icmpv6 {
+        icmp_type: u8,
+        code: u8,
+        rest: [u8; 4],
+    },
+}
+
+/// Fluent packet builder supporting Ethernet II, up to 2 VLAN tags (802.1Q / 802.1ad),
+/// IPv4 (with options), IPv6 (with extension headers), ARP, TCP (with options), UDP,
+/// ICMPv4, and ICMPv6 with automatic length fields and RFC 1071 checksums.
+pub struct PacketBuilder {
+    priv has_eth: bool,
+    priv eth_src: [u8; 6],
+    priv eth_dst: [u8; 6],
+    priv custom_ethertype: u16,
+    priv vlans: VlanStack,
+    priv net: BuilderNet,
+    priv transport: BuilderTransport,
+}
+
+/// Start building an Ethernet II frame from `src_mac` to `dst_mac`.
+pub fn PacketBuilder.ethernet2(src_mac: [u8; 6], dst_mac: [u8; 6]) -> PacketBuilder {
+    PacketBuilder {
+        has_eth: true,
+        eth_src: src_mac,
+        eth_dst: dst_mac,
+        custom_ethertype: 0u16,
+        vlans: VlanStack.empty(),
+        net: .None,
+        transport: .None { protocol: 0u8 },
+    }
+}
+
+/// Start building a raw IP packet (without an Ethernet II link header).
+pub fn PacketBuilder.raw_ip() -> PacketBuilder {
+    PacketBuilder {
+        has_eth: false,
+        eth_src: [0u8; 6],
+        eth_dst: [0u8; 6],
+        custom_ethertype: 0u16,
+        vlans: VlanStack.empty(),
+        net: .None,
+        transport: .None { protocol: 0u8 },
+    }
+}
+
+/// Push a single 802.1Q VLAN tag (`tpid = 0x8100`). Up to 2 stacked tags are supported.
+pub fn PacketBuilder.vlan(move b: PacketBuilder, vid: u16, pcp: u8, dei: bool) -> PacketBuilder {
+    b.vlan_with_tpid(ETHERTYPE_VLAN, vid, pcp, dei)
+}
+
+/// Push a VLAN tag with explicit TPID (`0x8100` for 802.1Q, `0x88A8` for 802.1ad QinQ).
+pub fn PacketBuilder.vlan_with_tpid(
+    move b: PacketBuilder,
+    tpid: u16,
+    vid: u16,
+    pcp: u8,
+    dei: bool,
+) -> PacketBuilder {
+    let tag: VlanHeader = VlanHeader {
+        tpid,
+        pcp: pcp & 0x07u8,
+        dei,
+        vid: vid & 0x0FFFu16,
+        ethertype: 0u16,
+    }
+    if b.vlans.count == 0u8 {
+        b.vlans = VlanStack.single(tag)
+    } else if b.vlans.count == 1u8 {
+        b.vlans = VlanStack.double(b.vlans.outer, tag)
+    }
+    b
+}
+
+/// Add an IPv4 network header with `src`, `dst`, and `ttl` (`DF = true` by default).
+pub fn PacketBuilder.ipv4(move b: PacketBuilder, src: [u8; 4], dst: [u8; 4], ttl: u8) -> PacketBuilder {
+    b.net = .Ipv4 {
+        src,
+        dst,
+        ttl,
+        dscp: 0u8,
+        ecn: 0u8,
+        identification: 0u16,
+        dont_fragment: true,
+        more_fragments: false,
+        frag_offset: 0u16,
+        options: Vec.new<u8>(),
+    }
+    b
+}
+
+/// IPv4 fragmentation and QoS configuration for `PacketBuilder.ipv4_config`.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Config {
+    pub dscp: u8 = 0u8,
+    pub ecn: u8 = 0u8,
+    pub identification: u16 = 0u16,
+    pub dont_fragment: bool = true,
+    pub more_fragments: bool = false,
+    pub frag_offset: u16 = 0u16,
+}
+
+/// Configure IPv4 header metadata (`Ipv4Config`) and optional raw IPv4 header options.
+pub fn PacketBuilder.ipv4_config(
+    move b: PacketBuilder,
+    cfg: Ipv4Config,
+    options: [u8],
+) -> PacketBuilder {
+    let opt_vec: Vec<u8> = Vec.with_capacity<u8>(options.len())
+    for byte in options {
+        opt_vec.push(byte)
+    }
+    match b.net {
+        .Ipv4 { src, dst, ttl, .. } => {
+            b.net = .Ipv4 {
+                src,
+                dst,
+                ttl,
+                dscp: cfg.dscp,
+                ecn: cfg.ecn,
+                identification: cfg.identification,
+                dont_fragment: cfg.dont_fragment,
+                more_fragments: cfg.more_fragments,
+                frag_offset: cfg.frag_offset,
+                options: move opt_vec,
+            }
+        },
+        _ => (),
+    }
+    b
+}
+
+/// Add an IPv6 network header with `src`, `dst`, and `hop_limit`.
+pub fn PacketBuilder.ipv6(move b: PacketBuilder, src: [u8; 16], dst: [u8; 16], hop_limit: u8) -> PacketBuilder {
+    b.net = .Ipv6 {
+        src,
+        dst,
+        hop_limit,
+        traffic_class: 0u8,
+        flow_label: 0u32,
+        exts: Vec.new<BuilderIpv6Ext>(),
+    }
+    b
+}
+
+/// Set IPv6 `traffic_class` and 20-bit `flow_label`.
+pub fn PacketBuilder.ipv6_flow(move b: PacketBuilder, traffic_class: u8, flow_label: u32) -> PacketBuilder {
+    match move b.net {
+        .Ipv6 { src, dst, hop_limit, exts, .. } => {
+            b.net = .Ipv6 {
+                src,
+                dst,
+                hop_limit,
+                traffic_class,
+                flow_label: flow_label & 0x000F_FFFFu32,
+                exts: move exts,
+            }
+        },
+        other => { b.net = move other },
+    }
+    b
+}
+
+/// Append an IPv6 extension header (`protocol`: `0` HopByHop, `43` Routing, `60` DestOpts,
+/// `44` Fragment, `51` Auth). `body` contains the bytes *after* byte 0 (`next_header`), which
+/// is filled automatically during serialization.
+/// For `0`/`43`/`60`, `body` must be `7 + 8*k` bytes (`body[0]` = `hdr_ext_len = k`).
+/// For `44` (Fragment), `body` must be 7 bytes (`[0, off_hi, off_lo_m, id0, id1, id2, id3]`).
+pub fn PacketBuilder.ipv6_ext(move b: PacketBuilder, protocol: u8, body: [u8]) -> PacketBuilder {
+    let body_vec: Vec<u8> = Vec.with_capacity<u8>(body.len())
+    for byte in body {
+        body_vec.push(byte)
+    }
+    match move b.net {
+        .Ipv6 { src, dst, hop_limit, traffic_class, flow_label, exts } => {
+            exts.push(BuilderIpv6Ext { protocol, body: move body_vec })
+            b.net = .Ipv6 { src, dst, hop_limit, traffic_class, flow_label, exts: move exts }
+        },
+        other => { b.net = move other },
+    }
+    b
+}
+
+/// Add an ARP packet as the Ethernet II payload.
+pub fn PacketBuilder.arp(move b: PacketBuilder, arp: ArpPacket) -> PacketBuilder {
+    b.net = .Arp(arp)
+    b
+}
+
+/// Add a TCP transport header (without options; chain `.tcp_options` to attach options).
+pub fn PacketBuilder.tcp(
+    move b: PacketBuilder,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u16,
+    window_size: u16,
+) -> PacketBuilder {
+    b.transport = .Tcp {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags: flags & 0x01FFu16,
+        window_size,
+        urgent_ptr: 0u16,
+        options: Vec.new<u8>(),
+    }
+    b
+}
+
+/// Attach raw TCP options bytes (padded automatically to a 4-byte multiple up to 40 bytes).
+pub fn PacketBuilder.tcp_options(move b: PacketBuilder, options: [u8]) -> PacketBuilder {
+    let opt_vec: Vec<u8> = Vec.with_capacity<u8>(options.len())
+    for byte in options {
+        opt_vec.push(byte)
+    }
+    match b.transport {
+        .Tcp { src_port, dst_port, seq, ack, flags, window_size, urgent_ptr, .. } => {
+            b.transport = .Tcp {
+                src_port,
+                dst_port,
+                seq,
+                ack,
+                flags,
+                window_size,
+                urgent_ptr,
+                options: move opt_vec,
+            }
+        },
+        _ => (),
+    }
+    b
+}
+
+/// Add a UDP transport header.
+pub fn PacketBuilder.udp(move b: PacketBuilder, src_port: u16, dst_port: u16) -> PacketBuilder {
+    b.transport = .Udp { src_port, dst_port }
+    b
+}
+
+/// Add an ICMPv4 header (`icmp_type`, `code`, 4-byte `rest`).
+pub fn PacketBuilder.icmpv4(move b: PacketBuilder, icmp_type: u8, code: u8, rest: [u8; 4]) -> PacketBuilder {
+    b.transport = .Icmpv4 { icmp_type, code, rest }
+    b
+}
+
+/// Add an ICMPv4 Echo Request header (`type = 8, code = 0`).
+pub fn PacketBuilder.icmpv4_echo_request(move b: PacketBuilder, id: u16, seq: u16) -> PacketBuilder {
+    let rest: [u8; 4] = [
+        (id >> 8u16).to_u8(),
+        (id & 0xFFu16).to_u8(),
+        (seq >> 8u16).to_u8(),
+        (seq & 0xFFu16).to_u8(),
+    ]
+    b.icmpv4(8u8, 0u8, rest)
+}
+
+/// Add an ICMPv4 Echo Reply header (`type = 0, code = 0`).
+pub fn PacketBuilder.icmpv4_echo_reply(move b: PacketBuilder, id: u16, seq: u16) -> PacketBuilder {
+    let rest: [u8; 4] = [
+        (id >> 8u16).to_u8(),
+        (id & 0xFFu16).to_u8(),
+        (seq >> 8u16).to_u8(),
+        (seq & 0xFFu16).to_u8(),
+    ]
+    b.icmpv4(0u8, 0u8, rest)
+}
+
+/// Add an ICMPv6 header (`icmp_type`, `code`, 4-byte `rest`).
+pub fn PacketBuilder.icmpv6(move b: PacketBuilder, icmp_type: u8, code: u8, rest: [u8; 4]) -> PacketBuilder {
+    b.transport = .Icmpv6 { icmp_type, code, rest }
+    b
+}
+
+/// Add an ICMPv6 Echo Request header (`type = 128, code = 0`).
+pub fn PacketBuilder.icmpv6_echo_request(move b: PacketBuilder, id: u16, seq: u16) -> PacketBuilder {
+    let rest: [u8; 4] = [
+        (id >> 8u16).to_u8(),
+        (id & 0xFFu16).to_u8(),
+        (seq >> 8u16).to_u8(),
+        (seq & 0xFFu16).to_u8(),
+    ]
+    b.icmpv6(128u8, 0u8, rest)
+}
+
+/// Add an ICMPv6 Echo Reply header (`type = 129, code = 0`).
+pub fn PacketBuilder.icmpv6_echo_reply(move b: PacketBuilder, id: u16, seq: u16) -> PacketBuilder {
+    let rest: [u8; 4] = [
+        (id >> 8u16).to_u8(),
+        (id & 0xFFu16).to_u8(),
+        (seq >> 8u16).to_u8(),
+        (seq & 0xFFu16).to_u8(),
+    ]
+    b.icmpv6(129u8, 0u8, rest)
+}
+
+/// Helper: determine upper-layer IP protocol number from `BuilderTransport`.
+priv fn transport_ip_proto(tr: BuilderTransport) -> u8 {
+    match tr {
+        .Tcp { .. } => IP_PROTO_TCP,
+        .Udp { .. } => IP_PROTO_UDP,
+        .Icmpv4 { .. } => IP_PROTO_ICMP,
+        .Icmpv6 { .. } => IP_PROTO_ICMPV6,
+        .None { protocol } => protocol,
+    }
+}
+
+/// Helper: serialize transport header + payload into `out`, returning `(start, len)`.
+priv fn write_transport_raw(
+    tr: BuilderTransport,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> (u64, u64) fails { ParseError } {
+    let start: u64 = out.len()
+    match tr {
+        .Tcp { src_port, dst_port, seq, ack, flags, window_size, urgent_ptr, options } => {
+            let opt_len: u64 = options.len()
+            let padded_opt: u64 = (opt_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+            if padded_opt > 40u64 {
+                fail .PayloadTooLarge { len: padded_opt, max: 40u64 }
+            }
+            let data_offset: u16 = (5u64 + padded_opt / 4u64).to_u16()
+            let off_flags: u16 = (data_offset << 12u16) | (flags & 0x01FFu16)
+            out.push_u16_be(src_port)
+            out.push_u16_be(dst_port)
+            out.push_u32_be(seq)
+            out.push_u32_be(ack)
+            out.push_u16_be(off_flags)
+            out.push_u16_be(window_size)
+            out.push_u16_be(0u16)
+            out.push_u16_be(urgent_ptr)
+            if opt_len > 0u64 {
+                out.push_bytes(options.view_of())
+                let pad: u64 = padded_opt - opt_len
+                let k: u64 = 0u64
+                while k < pad {
+                    out.push_byte(0u8)
+                    k = k + 1u64
+                }
+            }
+            out.push_bytes(payload)
+            (start, out.len() - start)
+        },
+        .Udp { src_port, dst_port } => {
+            let udp_len: u64 = UDP_HEADER_LEN + payload.len()
+            if udp_len > 65535u64 {
+                fail .PayloadTooLarge { len: udp_len, max: 65535u64 }
+            }
+            out.push_u16_be(src_port)
+            out.push_u16_be(dst_port)
+            out.push_u16_be(udp_len.to_u16())
+            out.push_u16_be(0u16)
+            out.push_bytes(payload)
+            (start, out.len() - start)
+        },
+        .Icmpv4 { icmp_type, code, rest } => {
+            out.push_byte(icmp_type)
+            out.push_byte(code)
+            out.push_u16_be(0u16)
+            out.push_bytes(rest)
+            out.push_bytes(payload)
+            let csum: u16 = icmpv4_checksum(out.view_of()[start..out.len()])
+            out.put_u16_be(start + 2u64, csum)
+            (start, out.len() - start)
+        },
+        .Icmpv6 { icmp_type, code, rest } => {
+            out.push_byte(icmp_type)
+            out.push_byte(code)
+            out.push_u16_be(0u16)
+            out.push_bytes(rest)
+            out.push_bytes(payload)
+            (start, out.len() - start)
+        },
+        .None { .. } => {
+            out.push_bytes(payload)
+            (start, out.len() - start)
+        },
+    }
+}
+
+/// Write the complete packet with all lengths and RFC 1071 checksums computed into `out`.
+pub fn PacketBuilder.write_to(b: PacketBuilder, payload: [u8], mut out: std.bytes.Bytes) fails { ParseError } {
+    let inner_et: u16 = match b.net {
+        .Ipv4 { .. } => ETHERTYPE_IPV4,
+        .Ipv6 { .. } => ETHERTYPE_IPV6,
+        .Arp(_) => ETHERTYPE_ARP,
+        .None => b.custom_ethertype,
+    }
+
+    // 1. Link layer (Ethernet II + optional 1–2 VLAN tags)
+    if b.has_eth {
+        let eth_et: u16 = if b.vlans.count >= 1u8 { b.vlans.outer.tpid } else { inner_et }
+        let eth: Ethernet2Header = Ethernet2Header {
+            dst_mac: b.eth_dst,
+            src_mac: b.eth_src,
+            ethertype: eth_et,
+        }
+        eth.write_to(mut out)
+        if b.vlans.count == 1u8 {
+            let v1: VlanHeader = VlanHeader { ethertype: inner_et, ..b.vlans.outer }
+            v1.write_to(mut out)
+        } else if b.vlans.count == 2u8 {
+            let v1: VlanHeader = VlanHeader { ethertype: b.vlans.inner.tpid, ..b.vlans.outer }
+            let v2: VlanHeader = VlanHeader { ethertype: inner_et, ..b.vlans.inner }
+            v1.write_to(mut out)
+            v2.write_to(mut out)
+        }
+    }
+
+    // 2. Network + Transport layers
+    match b.net {
+        .Arp(arp) => {
+            arp.write_to(mut out)
+            if payload.len() > 0u64 {
+                out.push_bytes(payload)
+            }
+        },
+        .Ipv4 { src, dst, ttl, dscp, ecn, identification, dont_fragment, more_fragments, frag_offset, options } => {
+            let proto: u8 = transport_ip_proto(b.transport)
+            let ip_start: u64 = out.len()
+            let padded_opt: u64 = (options.len() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+            if padded_opt > 40u64 {
+                fail .PayloadTooLarge { len: padded_opt, max: 40u64 }
+            }
+            let hdr_len: u64 = IPV4_MIN_HEADER_LEN + padded_opt
+            let stub: Ipv4Header = Ipv4Header {
+                version: 4u8,
+                ihl: (hdr_len / 4u64).to_u8(),
+                dscp,
+                ecn,
+                total_len: hdr_len.to_u16(),
+                identification,
+                dont_fragment,
+                more_fragments,
+                frag_offset,
+                ttl,
+                protocol: proto,
+                payload_protocol: proto,
+                header_checksum: 0u16,
+                src,
+                dst,
+                header_range: PayloadRange.empty(),
+                options: PayloadRange.empty(),
+            }
+            stub.write_to(options.view_of(), mut out)?
+            let (tr_start, tr_len): (u64, u64) = write_transport_raw(b.transport, payload, mut out)?
+            let total_len: u64 = hdr_len + tr_len
+            if total_len > 65535u64 {
+                fail .PayloadTooLarge { len: total_len, max: 65535u64 }
+            }
+            // Patch IPv4 total_len and recompute IPv4 header checksum.
+            out.put_u16_be(ip_start + 2u64, total_len.to_u16())
+            out.put_u16_be(ip_start + 10u64, 0u16)
+            let ip_csum: u16 = ipv4_header_checksum(out.view_of()[ip_start..(ip_start + hdr_len)])
+            out.put_u16_be(ip_start + 10u64, ip_csum)
+
+            // Patch TCP / UDP IPv4 pseudo-header checksum.
+            let tr_end: u64 = tr_start + tr_len
+            match b.transport {
+                .Tcp { .. } => {
+                    let csum: u16 = tcp_checksum_ipv4(src, dst, out.view_of()[tr_start..tr_end])
+                    out.put_u16_be(tr_start + 16u64, csum)
+                },
+                .Udp { .. } => {
+                    let csum: u16 = udp_checksum_ipv4(src, dst, out.view_of()[tr_start..tr_end])
+                    out.put_u16_be(tr_start + 6u64, csum)
+                },
+                _ => (),
+            }
+        },
+        .Ipv6 { src, dst, hop_limit, traffic_class, flow_label, exts } => {
+            let upper_proto: u8 = transport_ip_proto(b.transport)
+            let first_nh: u8 = if exts.len() > 0u64 { exts[0u64].protocol } else { upper_proto }
+            let ip_start: u64 = out.len()
+            let stub: Ipv6Header = Ipv6Header {
+                traffic_class,
+                flow_label,
+                payload_len: 0u16,
+                next_header: first_nh,
+                hop_limit,
+                src,
+                dst,
+                ext_headers: PayloadRange.empty(),
+                ext_count: 0u8,
+                payload_protocol: upper_proto,
+                fragmented: false,
+            }
+            stub.write_to(mut out)
+
+            let ext_count: u64 = exts.len()
+            let i: u64 = 0u64
+            while i < ext_count {
+                let next_nh: u8 = if i + 1u64 < ext_count { exts[i + 1u64].protocol } else { upper_proto }
+                out.push_byte(next_nh)
+                out.push_bytes(exts[i].body.view_of())
+                i = i + 1u64
+            }
+
+            let (tr_start, tr_len): (u64, u64) = write_transport_raw(b.transport, payload, mut out)?
+            let v6_payload_len: u64 = out.len() - (ip_start + IPV6_HEADER_LEN)
+            if v6_payload_len > 65535u64 {
+                fail .PayloadTooLarge { len: v6_payload_len, max: 65535u64 }
+            }
+            out.put_u16_be(ip_start + 4u64, v6_payload_len.to_u16())
+
+            // Patch TCP / UDP / ICMPv6 IPv6 pseudo-header checksum.
+            let tr_end: u64 = tr_start + tr_len
+            match b.transport {
+                .Tcp { .. } => {
+                    let csum: u16 = tcp_checksum_ipv6(src, dst, out.view_of()[tr_start..tr_end])
+                    out.put_u16_be(tr_start + 16u64, csum)
+                },
+                .Udp { .. } => {
+                    let csum: u16 = udp_checksum_ipv6(src, dst, out.view_of()[tr_start..tr_end])
+                    out.put_u16_be(tr_start + 6u64, csum)
+                },
+                .Icmpv6 { .. } => {
+                    let csum: u16 = icmpv6_checksum(src, dst, out.view_of()[tr_start..tr_end])
+                    out.put_u16_be(tr_start + 2u64, csum)
+                },
+                _ => (),
+            }
+        },
+        .None => {
+            let _ = write_transport_raw(b.transport, payload, mut out)?
+        },
+    }
+}
+
+/// Build the complete packet into a fresh `Vec<u8>`.
+pub fn PacketBuilder.build(b: PacketBuilder, payload: [u8]) -> Vec<u8> fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + payload.len())
+    b.write_to(payload, mut out)?
+    out.into_vec()
+}

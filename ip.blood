@@ -1,0 +1,597 @@
+/// Internet-layer zero-copy parsers and serializers: IPv4 (with options, AH, and RFC 1071
+/// checksum) and IPv6 (with chained extension headers, Fragment inspection, and anti-DoS cap).
+namespace pcap_ether
+
+/// Minimum IPv4 header length in bytes (`20`).
+pub const IPV4_MIN_HEADER_LEN: u64 = 20u64
+/// Fixed IPv6 base header length in bytes (`40`).
+pub const IPV6_HEADER_LEN: u64 = 40u64
+/// Fixed IPv6 Fragment extension header length in bytes (`8`).
+pub const IPV6_FRAGMENT_HEADER_LEN: u64 = 8u64
+
+/// Decoded IPv4 header (RFC 791). Options remain zero-copy in `options: PayloadRange`.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Header {
+    /// IP version (`4`).
+    pub version: u8,
+    /// Internet Header Length in 32-bit words (`5..=15`, i.e., `20..=60` bytes).
+    pub ihl: u8,
+    /// Differentiated Services Code Point (6 bits).
+    pub dscp: u8,
+    /// Explicit Congestion Notification (2 bits).
+    pub ecn: u8,
+    /// Total datagram length in bytes (header + payload).
+    pub total_len: u16,
+    /// Datagram identification.
+    pub identification: u16,
+    /// Don't Fragment (`DF`) flag.
+    pub dont_fragment: bool,
+    /// More Fragments (`MF`) flag.
+    pub more_fragments: bool,
+    /// Fragment offset in 8-byte units (13 bits).
+    pub frag_offset: u16,
+    /// Time To Live.
+    pub ttl: u8,
+    /// Raw IPv4 header `protocol` field.
+    pub protocol: u8,
+    /// Upper-layer protocol after any IPv4 Authentication Header (equals `protocol` when no AH).
+    pub payload_protocol: u8,
+    /// Header checksum stored in the packet.
+    pub header_checksum: u16,
+    /// Source IPv4 address.
+    pub src: [u8; 4],
+    /// Destination IPv4 address.
+    pub dst: [u8; 4],
+    /// Byte range of the full IPv4 header (base + options) in the source buffer.
+    pub header_range: PayloadRange,
+    /// Byte range of IPv4 options (empty when `ihl == 5`).
+    pub options: PayloadRange,
+}
+
+/// IPv4 header length in bytes (`ihl * 4`).
+@inline(always)
+pub fn Ipv4Header.header_len(h: Ipv4Header) -> u64 {
+    h.ihl.to_u64() * 4u64
+}
+
+/// Returns `true` if the IPv4 datagram is fragmented (`more_fragments || frag_offset != 0`).
+@inline(always)
+pub fn Ipv4Header.is_fragmented(h: Ipv4Header) -> bool {
+    h.more_fragments || h.frag_offset != 0u16
+}
+
+/// Verify the IPv4 header RFC 1071 checksum directly against the backing `frame`. Zero allocations.
+@inline
+pub fn Ipv4Header.verify_checksum(h: Ipv4Header, frame: [u8]) -> bool {
+    verify_ipv4_header_checksum_range(frame, h.header_range.start, h.header_range.len)
+}
+
+/// Compute the RFC 1071 header checksum for `h` combined with raw `options` bytes.
+pub fn Ipv4Header.calc_checksum(h: Ipv4Header, options: [u8]) -> u16 {
+    let opt_words: u64 = (options.len() + 3u64) / 4u64
+    let ihl_val: u8 = if h.ihl >= 5u8 { h.ihl } else { (5u64 + opt_words).to_u8() }
+    let b0: u8 = (4u8 << 4u8) | (ihl_val & 0x0Fu8)
+    let b1: u8 = ((h.dscp & 0x3Fu8) << 2u8) | (h.ecn & 0x03u8)
+    let df_bit: u16 = if h.dont_fragment { 0x4000u16 } else { 0u16 }
+    let mf_bit: u16 = if h.more_fragments { 0x2000u16 } else { 0u16 }
+    let flags_frag: u16 = df_bit | mf_bit | (h.frag_offset & 0x1FFFu16)
+
+    let acc: ChecksumAcc = ChecksumAcc.new()
+        .add_u16((b0.to_u16() << 8u16) | b1.to_u16())
+        .add_u16(h.total_len)
+        .add_u16(h.identification)
+        .add_u16(flags_frag)
+        .add_u16((h.ttl.to_u16() << 8u16) | h.protocol.to_u16())
+        .add_4bytes(h.src)
+        .add_4bytes(h.dst)
+        .add_slice(options)
+    acc.finish()
+}
+
+/// Serialize an IPv4 header + options into `out`.
+/// If `h.header_checksum == 0`, computes and writes the valid RFC 1071 header checksum.
+pub fn Ipv4Header.write_to(h: Ipv4Header, options: [u8], mut out: std.bytes.Bytes) fails { ParseError } {
+    let padded_opt_len: u64 = (options.len() + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+    if padded_opt_len > 40u64 {
+        fail .PayloadTooLarge { len: padded_opt_len, max: 40u64 }
+    }
+    let ihl_val: u8 = (5u64 + padded_opt_len / 4u64).to_u8()
+    let b0: u8 = (4u8 << 4u8) | (ihl_val & 0x0Fu8)
+    let b1: u8 = ((h.dscp & 0x3Fu8) << 2u8) | (h.ecn & 0x03u8)
+    let df_bit: u16 = if h.dont_fragment { 0x4000u16 } else { 0u16 }
+    let mf_bit: u16 = if h.more_fragments { 0x2000u16 } else { 0u16 }
+    let flags_frag: u16 = df_bit | mf_bit | (h.frag_offset & 0x1FFFu16)
+
+    let hdr_start: u64 = out.len()
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_u16_be(h.total_len)
+    out.push_u16_be(h.identification)
+    out.push_u16_be(flags_frag)
+    out.push_byte(h.ttl)
+    out.push_byte(h.protocol)
+    out.push_u16_be(h.header_checksum)
+    out.push_bytes(h.src)
+    out.push_bytes(h.dst)
+    if options.len() > 0u64 {
+        out.push_bytes(options)
+        let pad: u64 = padded_opt_len - options.len()
+        let k: u64 = 0u64
+        while k < pad {
+            out.push_byte(0u8)
+            k = k + 1u64
+        }
+    }
+    if h.header_checksum == 0u16 {
+        let csum: u16 = ipv4_header_checksum(out.view_of()[hdr_start..out.len()])
+        out.put_u16_be(hdr_start + 10u64, csum)
+    }
+}
+
+/// Parse an IPv4 header starting at `off` in `frame` (`avail` bytes available). Zero allocations.
+/// Validates version == 4, IHL >= 5, `header_len <= total_len <= avail`, and optional IPv4 AH.
+@inline
+@overflow(wrap)
+pub fn parse_ipv4(frame: [u8], off: u64, avail: u64) -> (Ipv4Header, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Ipv4, needed: IPV4_MIN_HEADER_LEN, actual }
+    }
+    if avail < IPV4_MIN_HEADER_LEN {
+        fail .Truncated { layer: .Ipv4, needed: IPV4_MIN_HEADER_LEN, actual: avail }
+    }
+    let ver_ihl: u8 = frame[off]
+    let version: u8 = ver_ihl >> 4u8
+    if version != 4u8 {
+        fail .InvalidIpVersion { expected: 4u8, got: version }
+    }
+    let ihl: u8 = ver_ihl & 0x0Fu8
+    if ihl < 5u8 {
+        fail .InvalidIhl { ihl }
+    }
+    let header_len: u64 = ihl.to_u64() << 2u64
+    if avail < header_len {
+        fail .Truncated { layer: .Ipv4, needed: header_len, actual: avail }
+    }
+    let total_len: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let total_len_u64: u64 = total_len.to_u64()
+    if total_len_u64 < header_len {
+        fail .InvalidTotalLength { total_len, header_len: header_len.to_u16() }
+    }
+    if avail < total_len_u64 {
+        fail .Truncated { layer: .Ipv4, needed: total_len_u64, actual: avail }
+    }
+
+    let dscp_ecn: u8 = frame[off + 1u64]
+    let dscp: u8 = dscp_ecn >> 2u8
+    let ecn: u8 = dscp_ecn & 0x03u8
+    let identification: u16 = std.bytes.load_u16_be(frame, off + 4u64)
+    let flags_frag: u16 = std.bytes.load_u16_be(frame, off + 6u64)
+    let dont_fragment: bool = (flags_frag & 0x4000u16) != 0u16
+    let more_fragments: bool = (flags_frag & 0x2000u16) != 0u16
+    let frag_offset: u16 = flags_frag & 0x1FFFu16
+    let ttl: u8 = frame[off + 8u64]
+    let protocol: u8 = frame[off + 9u64]
+    let header_checksum: u16 = std.bytes.load_u16_be(frame, off + 10u64)
+    let src: [u8; 4] = [
+        frame[off + 12u64],
+        frame[off + 13u64],
+        frame[off + 14u64],
+        frame[off + 15u64],
+    ]
+    let dst: [u8; 4] = [
+        frame[off + 16u64],
+        frame[off + 17u64],
+        frame[off + 18u64],
+        frame[off + 19u64],
+    ]
+
+    let payload_start: u64 = off + header_len
+    let payload_len: u64 = total_len_u64 - header_len
+    let payload_protocol: u8 = protocol
+
+    // Handle IPv4 Authentication Header (RFC 4302) for parity with etherparse::Ipv4Slice.
+    if protocol == IP_PROTO_AUTH {
+        if payload_len < 12u64 {
+            fail .Truncated { layer: .Ipv4, needed: 12u64, actual: payload_len }
+        }
+        let ah_plen: u8 = frame[payload_start + 1u64]
+        if ah_plen < 1u8 {
+            fail .InvalidIpv6ExtHeader { next_header: IP_PROTO_AUTH }
+        }
+        let ah_len: u64 = (ah_plen.to_u64() + 2u64) << 2u64
+        if payload_len < ah_len {
+            fail .Truncated { layer: .Ipv4, needed: ah_len, actual: payload_len }
+        }
+        payload_protocol = frame[payload_start]
+        payload_start = payload_start + ah_len
+        payload_len = payload_len - ah_len
+    }
+
+    let hdr: Ipv4Header = Ipv4Header {
+        version: 4u8,
+        ihl,
+        dscp,
+        ecn,
+        total_len,
+        identification,
+        dont_fragment,
+        more_fragments,
+        frag_offset,
+        ttl,
+        protocol,
+        payload_protocol,
+        header_checksum,
+        src,
+        dst,
+        header_range: PayloadRange { start: off, len: header_len },
+        options: PayloadRange { start: off + IPV4_MIN_HEADER_LEN, len: header_len - IPV4_MIN_HEADER_LEN },
+    }
+    (hdr, PayloadRange { start: payload_start, len: payload_len })
+}
+
+// --- IPv6 & Extension Headers (RFC 8200 / RFC 4302) ---
+
+/// Kind of recognized IPv6 extension header.
+@derive(Copy, Eq, Show)
+pub enum Ipv6ExtKind {
+    /// Hop-by-Hop Options (`0`).
+    HopByHop,
+    /// Routing (`43`).
+    Routing,
+    /// Fragment (`44`).
+    Fragment,
+    /// Authentication Header (`51`).
+    Auth,
+    /// Destination Options (`60`).
+    DestinationOptions,
+}
+
+/// Zero-copy descriptor of a single IPv6 extension header inside a frame.
+@derive(Copy, Eq, Show)
+pub struct Ipv6ExtEntry {
+    /// Recognized extension header kind.
+    pub kind: Ipv6ExtKind,
+    /// Protocol / Next Header number following this extension header.
+    pub next_header: u8,
+    /// Byte range of this extension header inside the frame.
+    pub range: PayloadRange,
+}
+
+/// Decoded IPv6 Fragment extension header (8 bytes, RFC 8200 §4.5).
+@derive(Copy, Eq, Show)
+pub struct Ipv6FragmentInfo {
+    /// Protocol / Next Header number of the fragmentable part.
+    pub next_header: u8,
+    /// 13-bit fragment offset in 8-octet units.
+    pub frag_offset: u16,
+    /// More Fragments (`M`) flag.
+    pub more_fragments: bool,
+    /// 32-bit fragment identification.
+    pub identification: u32,
+}
+
+/// Returns `true` when the fragment header actually fragments the payload.
+@inline(always)
+pub fn Ipv6FragmentInfo.is_fragmenting(f: Ipv6FragmentInfo) -> bool {
+    f.more_fragments || f.frag_offset != 0u16
+}
+
+/// Parse an 8-byte IPv6 Fragment extension header from `frame` at `range`.
+@inline
+@overflow(wrap)
+pub fn parse_ipv6_fragment(frame: [u8], range: PayloadRange) -> Ipv6FragmentInfo fails { ParseError } {
+    let n: u64 = frame.len()
+    if range.len < IPV6_FRAGMENT_HEADER_LEN || range.start > n || n - range.start < IPV6_FRAGMENT_HEADER_LEN {
+        fail .Truncated { layer: .Ipv6Ext, needed: IPV6_FRAGMENT_HEADER_LEN, actual: range.len }
+    }
+    let off: u64 = range.start
+    let next_header: u8 = frame[off]
+    let off_res_m: u16 = std.bytes.load_u16_be(frame, off + 2u64)
+    let frag_offset: u16 = off_res_m >> 3u16
+    let more_fragments: bool = (off_res_m & 1u16) != 0u16
+    let identification: u32 = std.bytes.load_u32_be(frame, off + 4u64)
+    Ipv6FragmentInfo { next_header, frag_offset, more_fragments, identification }
+}
+
+/// Decoded IPv6 header (40 bytes fixed) plus summary of chained extension headers.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Header {
+    /// Traffic Class (8 bits: 6-bit DSCP + 2-bit ECN).
+    pub traffic_class: u8,
+    /// Flow Label (20 bits).
+    pub flow_label: u32,
+    /// Payload Length field from the IPv6 base header (includes extension headers).
+    pub payload_len: u16,
+    /// Raw `Next Header` field from the 40-byte IPv6 base header.
+    pub next_header: u8,
+    /// Hop Limit (8 bits).
+    pub hop_limit: u8,
+    /// Source IPv6 address (16 bytes).
+    pub src: [u8; 16],
+    /// Destination IPv6 address (16 bytes).
+    pub dst: [u8; 16],
+    /// Byte range covering all walked extension headers (empty when `ext_count == 0`).
+    pub ext_headers: PayloadRange,
+    /// Number of extension headers traversed (`0..=MAX_IPV6_EXT_HEADERS`).
+    pub ext_count: u8,
+    /// Final upper-layer protocol after traversing extension headers.
+    pub payload_protocol: u8,
+    /// `true` if a Fragment extension header causes payload fragmentation.
+    pub fragmented: bool,
+}
+
+/// Differentiated Services Code Point (6 bits) from `traffic_class`.
+@inline(always)
+pub fn Ipv6Header.dscp(h: Ipv6Header) -> u8 {
+    h.traffic_class >> 2u8
+}
+
+/// Explicit Congestion Notification (2 bits) from `traffic_class`.
+@inline(always)
+pub fn Ipv6Header.ecn(h: Ipv6Header) -> u8 {
+    h.traffic_class & 0x03u8
+}
+
+/// Returns `true` if `nh` is a recognized walkable IPv6 extension header protocol number
+/// (`0` HopByHop, `43` Routing, `44` Fragment, `51` Auth, `60` DestinationOptions).
+/// Branchless 64-bit bitmask test (`(1<<0)|(1<<43)|(1<<44)|(1<<51)|(1<<60)`).
+@inline(always)
+@overflow(wrap)
+pub fn is_ipv6_ext_header(nh: u8) -> bool {
+    nh <= 60u8 && ((0x1008_1800_0000_0001u64 >> nh.to_u64()) & 1u64) != 0u64
+}
+
+/// Serialize a 40-byte IPv6 base header into `out`.
+pub fn Ipv6Header.write_to(h: Ipv6Header, mut out: std.bytes.Bytes) {
+    let v_tc_fl: u32 = (6u32 << 28u32) | (h.traffic_class.to_u32() << 20u32) | (h.flow_label & 0x000F_FFFFu32)
+    out.push_u32_be(v_tc_fl)
+    out.push_u16_be(h.payload_len)
+    out.push_byte(h.next_header)
+    out.push_byte(h.hop_limit)
+    out.push_bytes(h.src)
+    out.push_bytes(h.dst)
+}
+
+/// Zero-allocation cursor for iterating individual IPv6 extension headers inside a parsed packet.
+@derive(Copy, Eq, Show)
+pub struct Ipv6ExtCursor {
+    /// Current byte offset in the frame.
+    pub pos: u64,
+    /// Exclusive end offset of the extension headers region.
+    pub end: u64,
+    /// Next header protocol number expected at `pos`.
+    pub next_header: u8,
+    /// Number of extension headers yielded so far.
+    pub count: u8,
+}
+
+/// Create an extension-header cursor from a parsed `Ipv6Header`.
+@inline(always)
+pub fn Ipv6ExtCursor.from_header(h: Ipv6Header) -> Ipv6ExtCursor {
+    Ipv6ExtCursor {
+        pos: h.ext_headers.start,
+        end: h.ext_headers.end(),
+        next_header: h.next_header,
+        count: 0u8,
+    }
+}
+
+/// Advance the cursor and yield the next IPv6 extension header, or `.None` when complete.
+@inline
+@overflow(wrap)
+pub fn Ipv6ExtCursor.next(mut c: Ipv6ExtCursor, frame: [u8]) -> Option<Ipv6ExtEntry> fails { ParseError } {
+    if c.pos >= c.end || !is_ipv6_ext_header(c.next_header) {
+        return .None
+    }
+    if c.count >= MAX_IPV6_EXT_HEADERS {
+        fail .TooManyExtHeaders { limit: MAX_IPV6_EXT_HEADERS }
+    }
+    let rem: u64 = c.end - c.pos
+    let cur: u8 = c.next_header
+    if cur == IP_PROTO_HOPOPT && c.count > 0u8 {
+        fail .HopByHopNotFirst
+    }
+
+    if cur == IP_PROTO_IPV6_FRAG {
+        if rem < IPV6_FRAGMENT_HEADER_LEN {
+            fail .Truncated { layer: .Ipv6Ext, needed: IPV6_FRAGMENT_HEADER_LEN, actual: rem }
+        }
+        let nh: u8 = frame[c.pos]
+        let entry: Ipv6ExtEntry = Ipv6ExtEntry {
+            kind: .Fragment,
+            next_header: nh,
+            range: PayloadRange { start: c.pos, len: IPV6_FRAGMENT_HEADER_LEN },
+        }
+        c.pos = c.pos + IPV6_FRAGMENT_HEADER_LEN
+        c.next_header = nh
+        c.count = c.count + 1u8
+        return .Some(entry)
+    }
+
+    if cur == IP_PROTO_AUTH {
+        if rem < 12u64 {
+            fail .Truncated { layer: .Ipv6Ext, needed: 12u64, actual: rem }
+        }
+        let plen_enc: u8 = frame[c.pos + 1u64]
+        if plen_enc < 1u8 {
+            fail .InvalidIpv6ExtHeader { next_header: IP_PROTO_AUTH }
+        }
+        let ext_len: u64 = (plen_enc.to_u64() + 2u64) << 2u64
+        if rem < ext_len {
+            fail .Truncated { layer: .Ipv6Ext, needed: ext_len, actual: rem }
+        }
+        let nh: u8 = frame[c.pos]
+        let entry: Ipv6ExtEntry = Ipv6ExtEntry {
+            kind: .Auth,
+            next_header: nh,
+            range: PayloadRange { start: c.pos, len: ext_len },
+        }
+        c.pos = c.pos + ext_len
+        c.next_header = nh
+        c.count = c.count + 1u8
+        return .Some(entry)
+    }
+
+    // HopByHop (0), Routing (43), or DestinationOptions (60): length = (hdr_ext_len + 1) * 8.
+    if rem < 8u64 {
+        fail .Truncated { layer: .Ipv6Ext, needed: 8u64, actual: rem }
+    }
+    let ext_len: u64 = (frame[c.pos + 1u64].to_u64() + 1u64) << 3u64
+    if rem < ext_len {
+        fail .Truncated { layer: .Ipv6Ext, needed: ext_len, actual: rem }
+    }
+    let nh: u8 = frame[c.pos]
+    let kind: Ipv6ExtKind = if cur == IP_PROTO_HOPOPT {
+        .HopByHop
+    } else if cur == IP_PROTO_IPV6_ROUTE {
+        .Routing
+    } else {
+        .DestinationOptions
+    }
+    let entry: Ipv6ExtEntry = Ipv6ExtEntry {
+        kind,
+        next_header: nh,
+        range: PayloadRange { start: c.pos, len: ext_len },
+    }
+    c.pos = c.pos + ext_len
+    c.next_header = nh
+    c.count = c.count + 1u8
+    .Some(entry)
+}
+
+/// Parse an IPv6 header and safely skip chained extension headers (`HopByHop`, `Routing`,
+/// `Fragment`, `DestinationOptions`, `Auth`) up to `MAX_IPV6_EXT_HEADERS`. Zero allocations.
+@inline
+@overflow(wrap)
+pub fn parse_ipv6(frame: [u8], off: u64, avail: u64) -> (Ipv6Header, PayloadRange) fails { ParseError } {
+    let n: u64 = frame.len()
+    if off > n || avail > n - off {
+        let actual: u64 = if off <= n { n - off } else { 0u64 }
+        fail .Truncated { layer: .Ipv6, needed: IPV6_HEADER_LEN, actual }
+    }
+    if avail < IPV6_HEADER_LEN {
+        fail .Truncated { layer: .Ipv6, needed: IPV6_HEADER_LEN, actual: avail }
+    }
+    let first_word: u32 = std.bytes.load_u32_be(frame, off)
+    let version: u8 = (first_word >> 28u32).to_u8()
+    if version != 6u8 {
+        fail .InvalidIpVersion { expected: 6u8, got: version }
+    }
+    let traffic_class: u8 = ((first_word >> 20u32) & 0xFFu32).to_u8()
+    let flow_label: u32 = first_word & 0x000F_FFFFu32
+    let payload_len: u16 = std.bytes.load_u16_be(frame, off + 4u64)
+    let next_header: u8 = frame[off + 6u64]
+    let hop_limit: u8 = frame[off + 7u64]
+
+    let eff_payload_len: u64 = if payload_len == 0u16 && avail > IPV6_HEADER_LEN {
+        avail - IPV6_HEADER_LEN
+    } else {
+        let pl: u64 = payload_len.to_u64()
+        let expected: u64 = IPV6_HEADER_LEN + pl
+        if avail < expected {
+            fail .Truncated { layer: .Ipv6, needed: expected, actual: avail }
+        }
+        pl
+    }
+
+    let src: [u8; 16] = [
+        frame[off + 8u64], frame[off + 9u64], frame[off + 10u64], frame[off + 11u64],
+        frame[off + 12u64], frame[off + 13u64], frame[off + 14u64], frame[off + 15u64],
+        frame[off + 16u64], frame[off + 17u64], frame[off + 18u64], frame[off + 19u64],
+        frame[off + 20u64], frame[off + 21u64], frame[off + 22u64], frame[off + 23u64],
+    ]
+    let dst: [u8; 16] = [
+        frame[off + 24u64], frame[off + 25u64], frame[off + 26u64], frame[off + 27u64],
+        frame[off + 28u64], frame[off + 29u64], frame[off + 30u64], frame[off + 31u64],
+        frame[off + 32u64], frame[off + 33u64], frame[off + 34u64], frame[off + 35u64],
+        frame[off + 36u64], frame[off + 37u64], frame[off + 38u64], frame[off + 39u64],
+    ]
+
+    let ext_start: u64 = off + IPV6_HEADER_LEN
+    let pos: u64 = ext_start
+    let end: u64 = ext_start + eff_payload_len
+    let cur_nh: u8 = next_header
+    let ext_count: u8 = 0u8
+    let fragmented: bool = false
+
+    // Fast path: standard IPv6 packets with no extension headers skip the walk completely.
+    if is_ipv6_ext_header(cur_nh) {
+        if cur_nh == IP_PROTO_HOPOPT {
+            let rem0: u64 = end - pos
+            if rem0 < 8u64 {
+                fail .Truncated { layer: .Ipv6Ext, needed: 8u64, actual: rem0 }
+            }
+            let hbh_len: u64 = (frame[pos + 1u64].to_u64() + 1u64) << 3u64
+            if rem0 < hbh_len {
+                fail .Truncated { layer: .Ipv6Ext, needed: hbh_len, actual: rem0 }
+            }
+            cur_nh = frame[pos]
+            pos = pos + hbh_len
+            ext_count = 1u8
+        }
+
+        while is_ipv6_ext_header(cur_nh) {
+            if cur_nh == IP_PROTO_HOPOPT {
+                fail .HopByHopNotFirst
+            }
+            if ext_count >= MAX_IPV6_EXT_HEADERS {
+                fail .TooManyExtHeaders { limit: MAX_IPV6_EXT_HEADERS }
+            }
+            let rem: u64 = end - pos
+            if cur_nh == IP_PROTO_IPV6_FRAG {
+                if rem < IPV6_FRAGMENT_HEADER_LEN {
+                    fail .Truncated { layer: .Ipv6Ext, needed: IPV6_FRAGMENT_HEADER_LEN, actual: rem }
+                }
+                let frag_word: u16 = std.bytes.load_u16_be(frame, pos + 2u64)
+                if (frag_word & 0xFFF9u16) != 0u16 {
+                    fragmented = true
+                }
+                cur_nh = frame[pos]
+                pos = pos + IPV6_FRAGMENT_HEADER_LEN
+            } else if cur_nh == IP_PROTO_AUTH {
+                if rem < 12u64 {
+                    fail .Truncated { layer: .Ipv6Ext, needed: 12u64, actual: rem }
+                }
+                let plen_enc: u8 = frame[pos + 1u64]
+                if plen_enc < 1u8 {
+                    fail .InvalidIpv6ExtHeader { next_header: IP_PROTO_AUTH }
+                }
+                let ah_len: u64 = (plen_enc.to_u64() + 2u64) << 2u64
+                if rem < ah_len {
+                    fail .Truncated { layer: .Ipv6Ext, needed: ah_len, actual: rem }
+                }
+                cur_nh = frame[pos]
+                pos = pos + ah_len
+            } else {
+                // Routing (43) or DestinationOptions (60)
+                if rem < 8u64 {
+                    fail .Truncated { layer: .Ipv6Ext, needed: 8u64, actual: rem }
+                }
+                let ext_len: u64 = (frame[pos + 1u64].to_u64() + 1u64) << 3u64
+                if rem < ext_len {
+                    fail .Truncated { layer: .Ipv6Ext, needed: ext_len, actual: rem }
+                }
+                cur_nh = frame[pos]
+                pos = pos + ext_len
+            }
+            ext_count = ext_count + 1u8
+        }
+    }
+
+    let hdr: Ipv6Header = Ipv6Header {
+        traffic_class,
+        flow_label,
+        payload_len,
+        next_header,
+        hop_limit,
+        src,
+        dst,
+        ext_headers: PayloadRange { start: ext_start, len: pos - ext_start },
+        ext_count,
+        payload_protocol: cur_nh,
+        fragmented,
+    }
+    (hdr, PayloadRange { start: pos, len: end - pos })
+}

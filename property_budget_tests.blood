@@ -1,0 +1,348 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `dissect_ethernet`, `dissect_ip`,
+/// `verify_checksums`, `TcpOptionsCursor`, `Ipv6ExtCursor`, `PcapReader`, `PcapngReader`, and
+/// `PcapngOptionsCursor`, plus `std.Tape` round-trip and trap-free fuzz property tests.
+namespace pcap_ether
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dissect_and_checksums(
+    v4_tcp_frame: [u8],
+    v6_vlan_ext_icmp: [u8],
+    arp_frame: [u8],
+    raw_v4_udp: [u8],
+) -> bool fails { ParseError } {
+    let p1: ParsedPacket = dissect_ethernet(v4_tcp_frame)?
+    let cs1: bool = verify_checksums(p1, v4_tcp_frame)
+    let opt_cnt: u64 = match p1.transport {
+        .Tcp(t) => {
+            let c: TcpOptionsCursor = TcpOptionsCursor.new(t.options)
+            let cnt: u64 = 0u64
+            while c.next(v4_tcp_frame)?.is_some() {
+                cnt = cnt + 1u64
+            }
+            cnt
+        },
+        _ => 0u64,
+    }
+
+    let p2: ParsedPacket = dissect_ethernet(v6_vlan_ext_icmp)?
+    let cs2: bool = verify_checksums(p2, v6_vlan_ext_icmp)
+    let ext_cnt: u64 = match p2.net {
+        .Ipv6(v6) => {
+            let c: Ipv6ExtCursor = Ipv6ExtCursor.from_header(v6)
+            let cnt: u64 = 0u64
+            while c.next(v6_vlan_ext_icmp)?.is_some() {
+                cnt = cnt + 1u64
+            }
+            cnt
+        },
+        _ => 0u64,
+    }
+
+    let p3: ParsedPacket = dissect_ethernet(arp_frame)?
+    let ok3: bool = p3.net is .Arp(ArpPacket { oper: 1u16, .. })
+
+    let p4: ParsedPacket = dissect_ip(raw_v4_udp)?
+    let ok4: bool = verify_checksums(p4, raw_v4_udp) && (p4.transport is .Udp(_))
+
+    cs1 && opt_cnt >= 2u64 && cs2 && p2.vlans.len() == 1u64 && ext_cnt == 1u64 && ok3 && ok4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pcap_and_pcapng_readers(pcap_buf: [u8], pcapng_buf: [u8]) -> bool fails { ParseError } {
+    let pr: PcapReader = PcapReader.open(pcap_buf)?
+    let count: u64 = 0u64
+    while true {
+        let .Some(rec) = pr.next_record(pcap_buf)? else { break }
+        let frame: [u8] = pcap_buf[rec.data_range.start..rec.data_range.end()]
+        let p: ParsedPacket = dissect_ethernet(frame)?
+        if !verify_checksums(p, frame) {
+            return false
+        }
+        count = count + 1u64
+    }
+
+    let nr: PcapngReader = PcapngReader.new()
+    let blocks: u64 = 0u64
+    let pkts: u64 = 0u64
+    let opts_seen: u64 = 0u64
+    while true {
+        let .Some(blk) = nr.next_block(pcapng_buf)? else { break }
+        blocks = blocks + 1u64
+        match blk {
+            .Shb(shb) => {
+                let c: PcapngOptionsCursor = PcapngOptionsCursor.new(shb.options, nr.endian)
+                while c.next(pcapng_buf)?.is_some() { opts_seen = opts_seen + 1u64 }
+            },
+            .Epb(epb) => {
+                let frame: [u8] = pcapng_buf[epb.packet_data.start..epb.packet_data.end()]
+                let p: ParsedPacket = dissect_ethernet(frame)?
+                if !verify_checksums(p, frame) { return false }
+                pkts = pkts + 1u64
+                let c: PcapngOptionsCursor = PcapngOptionsCursor.new(epb.options, nr.endian)
+                while c.next(pcapng_buf)?.is_some() { opts_seen = opts_seen + 1u64 }
+            },
+            _ => (),
+        }
+    }
+
+    count == 2u64 && blocks == 3u64 && pkts == 1u64 && opts_seen >= 2u64
+}
+
+test "budget: dissector, checksums, cursors, PCAP reader, and PCAPNG reader execute with 0 heap allocs" {
+    let opts: Vec<u8> = encode_tcp_options([.Mss(1460u16), .SackPermitted, .WindowScale(6u8)])?
+    let v4_tcp: Vec<u8> = PacketBuilder.ethernet2([1u8; 6], [2u8; 6])
+        .ipv4([10u8, 0u8, 0u8, 1u8], [10u8, 0u8, 0u8, 2u8], 64u8)
+        .tcp(12345u16, 80u16, 100u32, 200u32, TCP_FLAG_ACK | TCP_FLAG_PSH, 4096u16)
+        .tcp_options(opts.view_of())
+        .build([0x48u8, 0x69u8, 0x21u8])?
+
+    let hbh: [u8; 7] = [0u8, 1u8, 4u8, 0u8, 0u8, 0u8, 0u8]
+    let v6_vlan: Vec<u8> = PacketBuilder.ethernet2([3u8; 6], [4u8; 6])
+        .vlan(77u16, 3u8, false)
+        .ipv6([0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+              [0x20u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8], 64u8)
+        .ipv6_ext(IP_PROTO_HOPOPT, hbh)
+        .icmpv6_echo_request(9u16, 1u16)
+        .build([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])?
+
+    let arp_f: Vec<u8> = PacketBuilder.ethernet2([5u8; 6], [0xFFu8; 6])
+        .arp(ArpPacket.request([5u8; 6], [192u8, 168u8, 0u8, 5u8], [192u8, 168u8, 0u8, 1u8]))
+        .build([])?
+
+    let raw_udp: Vec<u8> = PacketBuilder.raw_ip()
+        .ipv4([10u8, 2u8, 3u8, 4u8], [10u8, 2u8, 3u8, 5u8], 32u8)
+        .udp(5000u16, 53u16)
+        .build([1u8, 2u8, 3u8, 4u8, 5u8])?
+
+    assert zero_alloc_dissect_and_checksums(
+        v4_tcp.view_of(),
+        v6_vlan.view_of(),
+        arp_f.view_of(),
+        raw_udp.view_of(),
+    )?
+
+    let pw: PcapWriter = PcapWriter.new(LINKTYPE_ETHERNET, 65535u32)
+    pw.write_record(100u32, 1u32, v4_tcp.len().to_u32(), v4_tcp.view_of())?
+    pw.write_record(100u32, 2u32, v6_vlan.len().to_u32(), v6_vlan.view_of())?
+    let pcap_bytes: Vec<u8> = pw.into_bytes()
+
+    let ngw: PcapngWriter = PcapngWriter.new()
+    ngw.write_shb("cpu", "os", "app")?
+    ngw.write_idb(1u16, 65535u32, "eth0")?
+    ngw.write_epb(0u32, 9999u64, v4_tcp.len().to_u32(), v4_tcp.view_of(), "ok")?
+    let ng_bytes: Vec<u8> = ngw.into_bytes()
+
+    assert zero_alloc_pcap_and_pcapng_readers(pcap_bytes.view_of(), ng_bytes.view_of())?
+}
+
+// --- `std.Tape` Property & Fuzz Tests ---
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    t.pick(65536u64).to_u16()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    let hi: u32 = t.pick(65536u64).to_u32()
+    let lo: u32 = t.pick(65536u64).to_u32()
+    (hi << 16u32) | lo
+}
+
+test "property: arbitrary Ethernet/VLAN/IPv4|IPv6/TCP|UDP|ICMP build -> dissect roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src_mac: [u8; 6] = [tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t)]
+    let dst_mac: [u8; 6] = [tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t)]
+    let vlan_count: u64 = t.pick(3u64)
+    let is_v6: bool = t.pick(2u64) == 1u64
+    let tr_kind: u64 = t.pick(3u64)
+    let pay_len: u64 = t.pick(65u64)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(pay_len)
+    let i: u64 = 0u64
+    while i < pay_len {
+        payload.push(tape_u8(mut t))
+        i = i + 1u64
+    }
+
+    let b: PacketBuilder = PacketBuilder.ethernet2(src_mac, dst_mac)
+    let vid1: u16 = t.pick(4096u64).to_u16()
+    let vid2: u16 = t.pick(4096u64).to_u16()
+    if vlan_count >= 1u64 {
+        b = b.vlan(vid1, t.pick(8u64).to_u8(), t.pick(2u64) == 1u64)
+    }
+    if vlan_count == 2u64 {
+        b = b.vlan(vid2, t.pick(8u64).to_u8(), t.pick(2u64) == 1u64)
+    }
+
+    let sport: u16 = tape_u16(mut t)
+    let dport: u16 = tape_u16(mut t)
+    let seq: u32 = tape_u32(mut t)
+    let ack: u32 = tape_u32(mut t)
+    let flags: u16 = t.pick(512u64).to_u16()
+
+    if is_v6 {
+        let s6: [u8; 16] = [
+            0x20u8, 0x01u8, tape_u8(mut t), tape_u8(mut t), 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, tape_u8(mut t), tape_u8(mut t),
+        ]
+        let d6: [u8; 16] = [
+            0x20u8, 0x01u8, tape_u8(mut t), tape_u8(mut t), 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, tape_u8(mut t), tape_u8(mut t),
+        ]
+        b = b.ipv6(s6, d6, 64u8)
+        if tr_kind == 0u64 {
+            b = b.tcp(sport, dport, seq, ack, flags, 32768u16)
+        } else if tr_kind == 1u64 {
+            b = b.udp(sport, dport)
+        } else {
+            b = b.icmpv6_echo_request(sport, dport)
+        }
+    } else {
+        let s4: [u8; 4] = [10u8, tape_u8(mut t), tape_u8(mut t), tape_u8(mut t)]
+        let d4: [u8; 4] = [192u8, 168u8, tape_u8(mut t), tape_u8(mut t)]
+        b = b.ipv4(s4, d4, 64u8)
+        if tr_kind == 0u64 {
+            b = b.tcp(sport, dport, seq, ack, flags, 32768u16)
+        } else if tr_kind == 1u64 {
+            b = b.udp(sport, dport)
+        } else {
+            b = b.icmpv4_echo_request(sport, dport)
+        }
+    }
+
+    let wire: Vec<u8> = b.build(payload.view_of())?
+    let pkt: ParsedPacket = dissect_ethernet(wire.view_of())?
+    assert verify_checksums(pkt, wire.view_of())
+    assert pkt.vlans.len() == vlan_count
+    if vlan_count >= 1u64 { assert pkt.vlans.outer_vid() == .Some(vid1) }
+    if vlan_count == 2u64 { assert pkt.vlans.inner_vid() == .Some(vid2) }
+    assert pkt.payload.len == pay_len
+    let got_pay: [u8] = wire.view_of()[pkt.payload.start..pkt.payload.end()]
+    let j: u64 = 0u64
+    while j < pay_len {
+        assert got_pay[j] == payload[j]
+        j = j + 1u64
+    }
+}
+
+test "property: arbitrary PCAP and PCAPNG lossless roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let endian: Endian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let res: TimestampResolution = if t.pick(2u64) == 0u64 { .Microseconds } else { .Nanoseconds }
+    let rec_count: u64 = 1u64 + t.pick(5u64)
+
+    let pw: PcapWriter = PcapWriter.with_config(endian, res, 65535u32, LINKTYPE_ETHERNET)
+    let ngw: PcapngWriter = PcapngWriter.with_endian(endian)
+    ngw.write_shb("hw", "os", "pcap_ether")?
+    ngw.write_idb(1u16, 65535u32, "lo")?
+
+    let expected_lens: Vec<u64> = Vec.with_capacity<u64>(rec_count)
+    let k: u64 = 0u64
+    while k < rec_count {
+        let len: u64 = 1u64 + t.pick(40u64)
+        let pkt: Vec<u8> = Vec.with_capacity<u8>(len)
+        let j: u64 = 0u64
+        while j < len {
+            pkt.push(tape_u8(mut t))
+            j = j + 1u64
+        }
+        pw.write_record(1700000000u32 + k.to_u32(), (k * 1000u64).to_u32(), len.to_u32(), pkt.view_of())?
+        ngw.write_epb(0u32, 1000000u64 + k, len.to_u32(), pkt.view_of(), "")?
+        expected_lens.push(len)
+        k = k + 1u64
+    }
+
+    let pcap_raw: Vec<u8> = pw.into_bytes()
+    let pr: PcapReader = PcapReader.open(pcap_raw.view_of())?
+    assert pr.header.endian == endian && pr.header.resolution == res
+    let seen: u64 = 0u64
+    while true {
+        let .Some(rec) = pr.next_record(pcap_raw.view_of())? else { break }
+        assert rec.data_range.len == expected_lens[seen]
+        seen = seen + 1u64
+    }
+    assert seen == rec_count
+
+    let ng_raw: Vec<u8> = ngw.into_bytes()
+    let nr: PcapngReader = PcapngReader.new()
+    let epb_seen: u64 = 0u64
+    while true {
+        let .Some(blk) = nr.next_block(ng_raw.view_of())? else { break }
+        if blk is .Epb(epb) {
+            assert epb.packet_data.len == expected_lens[epb_seen]
+            epb_seen = epb_seen + 1u64
+        }
+    }
+    assert epb_seen == rec_count
+}
+
+priv fn fuzz_dissect_eth_probe(slice: [u8]) -> bool fails { ParseError } {
+    let p: ParsedPacket = dissect_ethernet(slice)?
+    let _ = verify_checksums(p, slice)
+    if p.transport is .Tcp(tcp) {
+        let tc: TcpOptionsCursor = TcpOptionsCursor.new(tcp.options)
+        while tc.next(slice)?.is_some() {}
+    }
+    if p.net is .Ipv6(v6) {
+        let ec: Ipv6ExtCursor = Ipv6ExtCursor.from_header(v6)
+        while ec.next(slice)?.is_some() {}
+    }
+    true
+}
+
+priv fn fuzz_pcap_probe(slice: [u8]) -> u64 fails { ParseError } {
+    let pr: PcapReader = PcapReader.open(slice)?
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        let .Some(_) = pr.next_record(slice)? else { break }
+        steps = steps + 1u64
+    }
+    steps
+}
+
+priv fn fuzz_pcapng_probe(slice: [u8]) -> u64 fails { ParseError } {
+    let nr: PcapngReader = PcapngReader.new()
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        let .Some(blk) = nr.next_block(slice)? else { break }
+        if blk is .Shb(shb) {
+            let oc: PcapngOptionsCursor = PcapngOptionsCursor.new(shb.options, nr.endian)
+            let os: u64 = 0u64
+            while os < 16u64 {
+                let .Some(_) = oc.next(slice)? else { break }
+                os = os + 1u64
+            }
+        }
+        steps = steps + 1u64
+    }
+    steps
+}
+
+test "property: trap-free fuzzing of dissect_ethernet, dissect_ip, PcapReader, PcapngReader" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(tape_u8(mut t))
+        i = i + 1u64
+    }
+    let slice: [u8] = buf.view_of()
+
+    // None of these may ever trap on arbitrary untrusted bytes!
+    let csum: u16 = internet_checksum(slice)
+    let r_eth: Result<bool, ParseError> = try fuzz_dissect_eth_probe(slice)
+    let r_ip: Result<ParsedPacket, ParseError> = try dissect_ip(slice)
+    let r_pcap: Result<u64, ParseError> = try fuzz_pcap_probe(slice)
+    let r_ng: Result<u64, ParseError> = try fuzz_pcapng_probe(slice)
+
+    assert (csum == csum)
+        && (r_eth.is_ok() || r_eth.is_err())
+        && (r_ip.is_ok() || r_ip.is_err())
+        && (r_pcap.is_ok() || r_pcap.is_err())
+        && (r_ng.is_ok() || r_ng.is_err())
+}

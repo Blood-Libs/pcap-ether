@@ -1,0 +1,207 @@
+/// Unit tests for classic PCAP (LE/BE, microseconds/nanoseconds) and PCAPNG (SHB auto-endian,
+/// IDB, EPB, SPB, ISB, 32-bit padded TLV options, multi-section switching, and error validation).
+namespace pcap_ether
+
+priv fn sample_eth_udp_frame(port: u16) -> Vec<u8> fails { ParseError } {
+    PacketBuilder.ethernet2([0x02u8, 0u8, 0u8, 0u8, 0u8, 1u8], [0x02u8, 0u8, 0u8, 0u8, 0u8, 2u8])
+        .ipv4([10u8, 1u8, 2u8, 3u8], [10u8, 1u8, 2u8, 4u8], 64u8)
+        .udp(port, 5353u16)
+        .build([0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8])?
+}
+
+test "pcap: roundtrip all 4 magic variants (LE/BE x us/ns) with full packet dissection" {
+    let f1: Vec<u8> = sample_eth_udp_frame(10001u16)?
+    let f2: Vec<u8> = sample_eth_udp_frame(10002u16)?
+
+    let configs: [(Endian, TimestampResolution); 4] = [
+        (.Little, .Microseconds),
+        (.Big, .Microseconds),
+        (.Little, .Nanoseconds),
+        (.Big, .Nanoseconds),
+    ]
+
+    for cfg in configs {
+        let endian: Endian = cfg.0
+        let res: TimestampResolution = cfg.1
+        let w: PcapWriter = PcapWriter.with_config(endian, res, 65535u32, LINKTYPE_ETHERNET)
+        w.write_record(1700000001u32, 123456u32, f1.len().to_u32(), f1.view_of())?
+        w.write_record(1700000002u32, 987654u32, f2.len().to_u32(), f2.view_of())?
+        let raw: Vec<u8> = w.into_bytes()
+
+        let r: PcapReader = PcapReader.open(raw.view_of())?
+        assert r.header.endian == endian
+        assert r.header.resolution == res
+        assert r.header.version_major == 2u16
+        assert r.header.version_minor == 4u16
+        assert r.header.snaplen == 65535u32
+        assert r.header.linktype == LINKTYPE_ETHERNET
+
+        let .Some(rec1) = r.next_record(raw.view_of())? else { assert false; return }
+        assert rec1.ts_sec == 1700000001u32 && rec1.ts_subsec == 123456u32
+        assert rec1.incl_len.to_u64() == f1.len()
+        let p1: ParsedPacket = dissect_ethernet(raw.view_of()[rec1.data_range.start..rec1.data_range.end()])?
+        assert verify_checksums(p1, raw.view_of()[rec1.data_range.start..rec1.data_range.end()])
+        assert p1.transport is .Udp(UdpHeader { src_port: 10001u16, .. })
+
+        let .Some(rec2) = r.next_record(raw.view_of())? else { assert false; return }
+        assert rec2.ts_sec == 1700000002u32 && rec2.ts_subsec == 987654u32
+        let p2: ParsedPacket = dissect_ethernet(raw.view_of()[rec2.data_range.start..rec2.data_range.end()])?
+        assert p2.transport is .Udp(UdpHeader { src_port: 10002u16, .. })
+
+        assert r.next_record(raw.view_of())? == .None
+    }
+}
+
+test "pcap: invalid magic and truncation errors" {
+    let bad_magic: [u8; 24] = [0x11u8; 24]
+    assert (try PcapReader.open(bad_magic)) is .Err(.InvalidPcapMagic { .. })
+
+    let short_hdr: [u8; 10] = [0u8; 10]
+    assert (try PcapReader.open(short_hdr)) is .Err(.Truncated { layer: .Pcap, .. })
+
+    let w: PcapWriter = PcapWriter.new(LINKTYPE_ETHERNET, 65535u32)
+    let f1: Vec<u8> = sample_eth_udp_frame(4444u16)?
+    w.write_record(10u32, 20u32, f1.len().to_u32(), f1.view_of())?
+    let raw: Vec<u8> = w.into_bytes()
+
+    // Truncate last 3 bytes of packet payload.
+    let trunc: [u8] = raw.view_of()[0u64..(raw.len() - 3u64)]
+    let r: PcapReader = PcapReader.open(trunc)?
+    assert (try r.next_record(trunc)) is .Err(.Truncated { layer: .Pcap, .. })
+}
+
+test "pcapng: SHB/IDB/EPB/SPB/ISB roundtrip in LE and BE + options cursor" {
+    let f1: Vec<u8> = sample_eth_udp_frame(20001u16)?
+    let f2: Vec<u8> = sample_eth_udp_frame(20002u16)?
+    // Ensure f1 has non-4-byte-aligned length (14 + 20 + 8 + 5 = 47 bytes) to exercise 32-bit padding!
+    assert f1.len() == 47u64
+
+    let endians: [Endian; 2] = [.Little, .Big]
+    for e in endians {
+        let w: PcapngWriter = PcapngWriter.with_endian(e)
+        w.write_shb("x86_64", "Linux", "pcap_ether-0.1.0")?
+        w.write_idb(1u16, 65535u32, "eth0")?
+        w.write_epb(0u32, 0x0000_0001_0000_1234u64, f1.len().to_u32(), f1.view_of(), "pkt-1")?
+        w.write_spb(f2.len().to_u32(), f2.view_of())?
+        w.write_isb(0u32, 0x0000_0001_0000_9999u64, .Some(42u64), .Some(1u64))?
+        let raw: Vec<u8> = w.into_bytes()
+
+        let r: PcapngReader = PcapngReader.new()
+
+        // 1. SHB
+        let .Some(.Shb(shb)) = r.next_block(raw.view_of())? else { assert false; return }
+        assert shb.endian == e
+        assert shb.major_version == 1u16 && shb.minor_version == 0u16
+        assert shb.section_length == -1i64
+        let opt_cur: PcapngOptionsCursor = PcapngOptionsCursor.new(shb.options, e)
+        let .Some(o1) = opt_cur.next(raw.view_of())? else { assert false; return }
+        assert o1.code == PCAPNG_OPT_SHB_HARDWARE && o1.length == 6u16
+        let .Some(o2) = opt_cur.next(raw.view_of())? else { assert false; return }
+        assert o2.code == PCAPNG_OPT_SHB_OS && o2.length == 5u16
+        let .Some(o3) = opt_cur.next(raw.view_of())? else { assert false; return }
+        assert o3.code == PCAPNG_OPT_SHB_USERAPPL && o3.length == 16u16
+        assert opt_cur.next(raw.view_of())? == .None
+
+        // 2. IDB
+        let .Some(.Idb(idb)) = r.next_block(raw.view_of())? else { assert false; return }
+        assert idb.link_type == 1u16 && idb.snap_len == 65535u32
+        let idb_opts: PcapngOptionsCursor = PcapngOptionsCursor.new(idb.options, e)
+        let .Some(if_opt) = idb_opts.next(raw.view_of())? else { assert false; return }
+        assert if_opt.code == PCAPNG_OPT_IF_NAME && if_opt.length == 4u16
+
+        // 3. EPB
+        let .Some(.Epb(epb)) = r.next_block(raw.view_of())? else { assert false; return }
+        assert epb.interface_id == 0u32
+        assert epb.timestamp() == 0x0000_0001_0000_1234u64
+        assert epb.captured_len == 47u32 && epb.original_len == 47u32
+        let epb_slice: [u8] = raw.view_of()[epb.packet_data.start..epb.packet_data.end()]
+        let epkt: ParsedPacket = dissect_ethernet(epb_slice)?
+        assert verify_checksums(epkt, epb_slice)
+        assert epkt.transport is .Udp(UdpHeader { src_port: 20001u16, .. })
+        let epb_opts: PcapngOptionsCursor = PcapngOptionsCursor.new(epb.options, e)
+        let .Some(copt) = epb_opts.next(raw.view_of())? else { assert false; return }
+        assert copt.code == PCAPNG_OPT_COMMENT && copt.length == 5u16
+
+        // 4. SPB
+        let .Some(.Spb(spb)) = r.next_block(raw.view_of())? else { assert false; return }
+        assert spb.original_len == 47u32 && spb.packet_data.len == 47u64
+        let spb_slice: [u8] = raw.view_of()[spb.packet_data.start..spb.packet_data.end()]
+        let spkt: ParsedPacket = dissect_ethernet(spb_slice)?
+        assert spkt.transport is .Udp(UdpHeader { src_port: 20002u16, .. })
+
+        // 5. ISB
+        let .Some(.Isb(isb)) = r.next_block(raw.view_of())? else { assert false; return }
+        assert isb.interface_id == 0u32 && isb.timestamp() == 0x0000_0001_0000_9999u64
+        let isb_opts: PcapngOptionsCursor = PcapngOptionsCursor.new(isb.options, e)
+        let .Some(r_opt) = isb_opts.next(raw.view_of())? else { assert false; return }
+        assert r_opt.code == PCAPNG_OPT_ISB_IFRECV && r_opt.length == 8u16
+        let .Some(d_opt) = isb_opts.next(raw.view_of())? else { assert false; return }
+        assert d_opt.code == PCAPNG_OPT_ISB_IFDROP && d_opt.length == 8u16
+        assert isb_opts.next(raw.view_of())? == .None
+
+        // EOF
+        assert r.next_block(raw.view_of())? == .None
+    }
+}
+
+test "pcapng: multi-section endian switch and trailing length mismatch detection" {
+    let w1: PcapngWriter = PcapngWriter.with_endian(.Little)
+    w1.write_shb("", "", "sec1")?
+    w1.write_idb(1u16, 1500u32, "")?
+    let b1: Vec<u8> = w1.into_bytes()
+
+    let w2: PcapngWriter = PcapngWriter.with_endian(.Big)
+    w2.write_shb("", "", "sec2")?
+    w2.write_idb(101u16, 9000u32, "")?
+    let b2: Vec<u8> = w2.into_bytes()
+
+    let combined: Vec<u8> = Vec.with_capacity<u8>(b1.len() + b2.len())
+    for byte in b1 { combined.push(byte) }
+    for byte in b2 { combined.push(byte) }
+
+    let r: PcapngReader = PcapngReader.new()
+    assert r.next_block(combined.view_of())? is .Some(.Shb(PcapngShb { endian: .Little, .. }))
+    assert r.next_block(combined.view_of())? is .Some(.Idb(PcapngIdb { link_type: 1u16, snap_len: 1500u32, .. }))
+    assert r.next_block(combined.view_of())? is .Some(.Shb(PcapngShb { endian: .Big, .. }))
+    assert r.next_block(combined.view_of())? is .Some(.Idb(PcapngIdb { link_type: 101u16, snap_len: 9000u32, .. }))
+    assert r.next_block(combined.view_of())? == .None
+
+    // Corrupt the trailing block length of the first SHB.
+    let corrupted: Vec<u8> = Vec.with_capacity<u8>(b1.len())
+    for byte in b1 { corrupted.push(byte) }
+    // SHB with 4-byte userappl option: 24 + (4+4) + 4 + 4 = 40 bytes; trailing len at 36..40.
+    let shb_len: u64 = std.bytes.load_u32_le(corrupted.view_of(), 4u64).to_u64()
+    corrupted[shb_len - 4u64] = corrupted[shb_len - 4u64] ^ 0x04u8
+    let r_bad: PcapngReader = PcapngReader.new()
+    assert (try r_bad.next_block(corrupted.view_of())) is .Err(.PcapngBlockLengthMismatch { .. })
+
+    // Invalid SHB byte-order magic and unsupported major version.
+    let bad_bom: [u8; 28] = [
+        0x0Au8, 0x0Du8, 0x0Du8, 0x0Au8, 28u8, 0u8, 0u8, 0u8,
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        28u8, 0u8, 0u8, 0u8,
+    ]
+    let r_bom: PcapngReader = PcapngReader.new()
+    assert (try r_bom.next_block(bad_bom)) is .Err(.InvalidPcapngByteOrderMagic { .. })
+
+    let bad_ver: [u8; 28] = [
+        0x0Au8, 0x0Du8, 0x0Du8, 0x0Au8, 28u8, 0u8, 0u8, 0u8,
+        0x4Du8, 0x3Cu8, 0x2Bu8, 0x1Au8, 2u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        28u8, 0u8, 0u8, 0u8,
+    ]
+    let r_ver: PcapngReader = PcapngReader.new()
+    assert (try r_ver.next_block(bad_ver)) == .Err(.UnsupportedPcapngVersion { major: 2u16, minor: 0u16 })
+
+    // Unknown block type (e.g. Name Resolution Block 0x00000004) preserved safely.
+    let unk_blk: [u8; 16] = [
+        0x04u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 16u8, 0u8, 0u8, 0u8,
+    ]
+    let r_unk: PcapngReader = PcapngReader.new()
+    assert r_unk.next_block(unk_blk)? == .Some(.Unknown {
+        block_type: 4u32,
+        body: PayloadRange { start: 8u64, len: 4u64 },
+    })
+}

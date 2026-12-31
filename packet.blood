@@ -1,0 +1,250 @@
+/// Single-pass zero-allocation packet dissector (`dissect_ethernet`, `dissect_ip`,
+/// `verify_checksums`) decoding Ethernet II -> 802.1Q/802.1ad VLANs -> (IPv4 | IPv6 | ARP)
+/// -> (TCP | UDP | ICMPv4 | ICMPv6) -> `PayloadRange`.
+namespace pcap_ether
+
+/// Decoded network-layer header (or `.None` for unknown/unsupported EtherTypes).
+@derive(Copy, Eq, Show)
+pub enum NetLayer {
+    None,
+    Ipv4(Ipv4Header),
+    Ipv6(Ipv6Header),
+    Arp(ArpPacket),
+}
+
+/// Decoded transport-layer header (or `.None` for fragmented, ARP, or unknown protocols).
+@derive(Copy, Eq, Show)
+pub enum TransportLayer {
+    None,
+    Tcp(TcpHeader),
+    Udp(UdpHeader),
+    Icmpv4(Icmpv4Header),
+    Icmpv6(Icmpv6Header),
+}
+
+/// Compact stack-allocated result of dissecting a full network frame in a single pass
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@derive(Eq, Show)
+pub struct ParsedPacket {
+    /// Ethernet II link header when dissected from an Ethernet frame (`.None` for raw IP).
+    pub ethernet: Option<Ethernet2Header>,
+    /// Up to 2 stacked IEEE 802.1Q / 802.1ad VLAN tags.
+    pub vlans: VlanStack,
+    /// Network layer (`Ipv4`, `Ipv6`, `Arp`, or `None`).
+    pub net: NetLayer,
+    /// Transport layer (`Tcp`, `Udp`, `Icmpv4`, `Icmpv6`, or `None`).
+    pub transport: TransportLayer,
+    /// Byte range of the transport segment/datagram (header + payload) for zero-copy checksums.
+    pub transport_range: PayloadRange,
+    /// Byte range of the innermost upper-layer payload inside the input buffer.
+    pub payload: PayloadRange,
+}
+
+/// Internal helper to dissect the transport layer for a given `protocol` and `ip_payload` range.
+@inline
+priv fn dissect_transport(
+    frame: [u8],
+    protocol: u8,
+    fragmented: bool,
+    ip_payload: PayloadRange,
+) -> (TransportLayer, PayloadRange, PayloadRange) fails { ParseError } {
+    if fragmented {
+        return (.None, PayloadRange.empty(), ip_payload)
+    }
+    if protocol == IP_PROTO_TCP {
+        let (tcp, pay): (TcpHeader, PayloadRange) = parse_tcp(frame, ip_payload.start, ip_payload.len)?
+        return (.Tcp(tcp), ip_payload, pay)
+    }
+    if protocol == IP_PROTO_UDP {
+        let (udp, pay): (UdpHeader, PayloadRange) = parse_udp(frame, ip_payload.start, ip_payload.len)?
+        let eff_tr: PayloadRange = PayloadRange { start: ip_payload.start, len: UDP_HEADER_LEN + pay.len }
+        return (.Udp(udp), eff_tr, pay)
+    }
+    if protocol == IP_PROTO_ICMP {
+        let (icmp4, pay): (Icmpv4Header, PayloadRange) = parse_icmpv4(frame, ip_payload.start, ip_payload.len)?
+        return (.Icmpv4(icmp4), ip_payload, pay)
+    }
+    if protocol == IP_PROTO_ICMPV6 {
+        let (icmp6, pay): (Icmpv6Header, PayloadRange) = parse_icmpv6(frame, ip_payload.start, ip_payload.len)?
+        return (.Icmpv6(icmp6), ip_payload, pay)
+    }
+    (.None, PayloadRange.empty(), ip_payload)
+}
+
+/// Dissect a full Ethernet II frame in a single pass with zero heap allocations:
+/// Ethernet II -> up to 2 stacked VLAN tags (802.1Q / 802.1ad) -> IPv4 / IPv6 / ARP
+/// -> TCP / UDP / ICMPv4 / ICMPv6 -> `PayloadRange`.
+@inline
+@overflow(wrap)
+pub fn dissect_ethernet(frame: [u8]) -> ParsedPacket fails { ParseError } {
+    let n: u64 = frame.len()
+    let eth: Ethernet2Header = parse_ethernet2(frame, 0u64)?
+    let off: u64 = ETHERNET2_HEADER_LEN
+    let et: u16 = eth.ethertype
+
+    // Fast path: untagged IPv4 (single EtherType comparison).
+    if et == ETHERTYPE_IPV4 {
+        let (ipv4, ip_pay): (Ipv4Header, PayloadRange) = parse_ipv4(frame, off, n - off)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(frame, ipv4.payload_protocol, ipv4.is_fragmented(), ip_pay)?
+        return ParsedPacket {
+            ethernet: .Some(eth),
+            vlans: VlanStack.empty(),
+            net: .Ipv4(ipv4),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+
+    // Fast path: untagged IPv6.
+    if et == ETHERTYPE_IPV6 {
+        let (ipv6, ip_pay): (Ipv6Header, PayloadRange) = parse_ipv6(frame, off, n - off)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(frame, ipv6.payload_protocol, ipv6.fragmented, ip_pay)?
+        return ParsedPacket {
+            ethernet: .Some(eth),
+            vlans: VlanStack.empty(),
+            net: .Ipv6(ipv6),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+
+    let vlans: VlanStack = VlanStack.empty()
+    if is_vlan_ethertype(et) {
+        let v1: VlanHeader = parse_vlan(frame, off, et)?
+        off = off + VLAN_HEADER_LEN
+        et = v1.ethertype
+        if is_vlan_ethertype(et) {
+            let v2: VlanHeader = parse_vlan(frame, off, et)?
+            off = off + VLAN_HEADER_LEN
+            et = v2.ethertype
+            vlans = VlanStack.double(v1, v2)
+        } else {
+            vlans = VlanStack.single(v1)
+        }
+    }
+
+    let avail: u64 = n - off
+
+    if et == ETHERTYPE_IPV4 {
+        let (ipv4, ip_pay): (Ipv4Header, PayloadRange) = parse_ipv4(frame, off, avail)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(frame, ipv4.payload_protocol, ipv4.is_fragmented(), ip_pay)?
+        return ParsedPacket {
+            ethernet: .Some(eth),
+            vlans,
+            net: .Ipv4(ipv4),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+
+    if et == ETHERTYPE_IPV6 {
+        let (ipv6, ip_pay): (Ipv6Header, PayloadRange) = parse_ipv6(frame, off, avail)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(frame, ipv6.payload_protocol, ipv6.fragmented, ip_pay)?
+        return ParsedPacket {
+            ethernet: .Some(eth),
+            vlans,
+            net: .Ipv6(ipv6),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+
+    if et == ETHERTYPE_ARP {
+        let arp: ArpPacket = parse_arp(frame, off, avail)?
+        return ParsedPacket {
+            ethernet: .Some(eth),
+            vlans,
+            net: .Arp(arp),
+            transport: .None,
+            transport_range: PayloadRange.empty(),
+            payload: PayloadRange { start: off + ARP_ETH_IPV4_LEN, len: avail - ARP_ETH_IPV4_LEN },
+        }
+    }
+
+    ParsedPacket {
+        ethernet: .Some(eth),
+        vlans,
+        net: .None,
+        transport: .None,
+        transport_range: PayloadRange.empty(),
+        payload: PayloadRange { start: off, len: avail },
+    }
+}
+
+/// Dissect a raw IPv4 or IPv6 packet (without an Ethernet II link header, e.g., `LINKTYPE_RAW`).
+/// Zero heap allocations.
+@inline
+pub fn dissect_ip(buf: [u8]) -> ParsedPacket fails { ParseError } {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .Truncated { layer: .Ipv4, needed: 1u64, actual: 0u64 }
+    }
+    let version: u8 = buf[0u64] >> 4u8
+    if version == 4u8 {
+        let (ipv4, ip_pay): (Ipv4Header, PayloadRange) = parse_ipv4(buf, 0u64, n)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(buf, ipv4.payload_protocol, ipv4.is_fragmented(), ip_pay)?
+        return ParsedPacket {
+            ethernet: .None,
+            vlans: VlanStack.empty(),
+            net: .Ipv4(ipv4),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+    if version == 6u8 {
+        let (ipv6, ip_pay): (Ipv6Header, PayloadRange) = parse_ipv6(buf, 0u64, n)?
+        let (tr, tr_range, pay): (TransportLayer, PayloadRange, PayloadRange) =
+            dissect_transport(buf, ipv6.payload_protocol, ipv6.fragmented, ip_pay)?
+        return ParsedPacket {
+            ethernet: .None,
+            vlans: VlanStack.empty(),
+            net: .Ipv6(ipv6),
+            transport: tr,
+            transport_range: tr_range,
+            payload: pay,
+        }
+    }
+    fail .InvalidIpVersion { expected: 4u8, got: version }
+}
+
+/// Verify both network-layer (IPv4 header) and transport-layer (TCP/UDP/ICMPv4/ICMPv6)
+/// RFC 1071 checksums for a dissected `ParsedPacket` against its original `frame`. Zero allocs.
+pub fn verify_checksums(pkt: ParsedPacket, frame: [u8]) -> bool {
+    let tr_start: u64 = pkt.transport_range.start
+    let tr_end: u64 = pkt.transport_range.end()
+    match pkt.net {
+        .Ipv4(v4) => {
+            if !v4.verify_checksum(frame) {
+                return false
+            }
+            match pkt.transport {
+                .Tcp(_) => verify_tcp_checksum_ipv4(v4.src, v4.dst, frame[tr_start..tr_end]),
+                .Udp(_) => verify_udp_checksum_ipv4(v4.src, v4.dst, frame[tr_start..tr_end]),
+                .Icmpv4(_) => verify_icmpv4_checksum(frame[tr_start..tr_end]),
+                .Icmpv6(_) => false,
+                .None => true,
+            }
+        },
+        .Ipv6(v6) => {
+            match pkt.transport {
+                .Tcp(_) => verify_tcp_checksum_ipv6(v6.src, v6.dst, frame[tr_start..tr_end]),
+                .Udp(_) => verify_udp_checksum_ipv6(v6.src, v6.dst, frame[tr_start..tr_end]),
+                .Icmpv6(_) => verify_icmpv6_checksum(v6.src, v6.dst, frame[tr_start..tr_end]),
+                .Icmpv4(_) => verify_icmpv4_checksum(frame[tr_start..tr_end]),
+                .None => true,
+            }
+        },
+        .Arp(_) => true,
+        .None => true,
+    }
+}
