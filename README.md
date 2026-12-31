@@ -1,5 +1,9 @@
 # `pcap_ether` (`Blood-Libs/pcap-ether`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/pcap-ether@v0.1.0 --name pcap_ether` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Zero-copy network packet dissector/builder (**Ethernet II, 802.1Q/802.1ad QinQ VLAN, ARP, IPv4, IPv6 + extension headers, TCP + options, UDP, ICMPv4, ICMPv6**) and streaming **PCAP & PCAPNG** reader/writer in pure **Blood `v0.0.26`**.
 
 - **`caps: []`**, **`0 unsafe`**, **`0` external dependencies** (Blood `std` only), **zero disk/network I/O**
@@ -91,6 +95,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `etherparse` 0.21.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`2219288802609957995`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 108-pcap-ether Benchmark Workload (Zero-Copy Ethernet II / VLAN / IPv4 / IPv6 / ARP / TCP / UDP / ICMP Packet Dissection)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.042 ms/call | 0.039 ms/call | Rust 1.06× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1856 KiB | 2260 KiB | -18% |
+| **Native ELF binary** (stripped release) | 151.2 KiB | 310.2 KiB | -51% |
+| **Release build time** (cold) | 1.7s | 3.8s | 2.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.058 ms/call | 0.070 ms/call | **Blood 1.22× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 13.1 KiB / **5.6 KiB** | 28.1 KiB / 11.3 KiB | -51% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 11.1 KiB / **5.1 KiB** | 27.1 KiB / 11.4 KiB | -55% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0` (1.22s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.06×** natively (`0.042 ms` vs `0.039 ms`) and **Blood is 1.22× faster in WASM32** (-55% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -18% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
