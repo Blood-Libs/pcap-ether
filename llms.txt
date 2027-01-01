@@ -1,0 +1,30 @@
+# pcap-ether (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Ethernet II / 802.1Q VLAN / ARP / IPv4 / IPv6 / TCP / UDP / ICMPv4/v6 packet dissector & builder plus PCAP and PCAPNG reader/writer
+
+- Version: v0.1.0
+- Package name: pcap_ether
+- Install: `blood pkg add github:Blood-Libs/pcap-ether@v0.1.0 --name pcap_ether`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/pcap-ether
+- Docs: https://blood-libs.github.io/pcap-ether/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.042 ms vs Rust 0.039 ms (0.94x Rust/Blood)
+- WASM32: Blood 0.058 ms vs Rust 0.070 ms
+- Native ELF: Blood 151.2 KiB vs Rust 310.2 KiB (-51%)
+- Peak RSS: Blood 1856 KiB vs Rust 2260 KiB (-18%)
+
+## Modules (9 source files, 4673 LOC, 35 pub fn)
+- `builder.blood` (660 LOC, 1 pub fn, 2 pub types)
+- `checksum.blood` (196 LOC, 7 pub fn, 1 pub types)
+- `error.blood` (194 LOC, 0 pub fn, 40 pub types)
+- `ether.blood` (287 LOC, 4 pub fn, 7 pub types)
+- `ip.blood` (597 LOC, 4 pub fn, 9 pub types)
+- `packet.blood` (250 LOC, 3 pub fn, 3 pub types)
+- `pcap.blood` (226 LOC, 0 pub fn, 11 pub types)
+- `pcapng.blood` (569 LOC, 0 pub fn, 26 pub types)
+- `transport.blood` (664 LOC, 16 pub fn, 13 pub types)
