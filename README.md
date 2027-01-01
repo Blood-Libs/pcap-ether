@@ -1,8 +1,18 @@
 # `pcap_ether` (`Blood-Libs/pcap-ether`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/pcap-ether@v0.1.0 --name pcap_ether` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/pcap-ether/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/pcap-ether/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/pcap-ether@v0.1.0 --name pcap_ether`
+> **Docs & Benchmarks:** [blood-libs.github.io/pcap-ether/](https://blood-libs.github.io/pcap-ether/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Core, Math & Systems
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.042 ms | 0.039 ms | Rust 1.06× faster |
+| WASM32 `Oz` gz | 5.1 KiB | 11.4 KiB | -55% |
+| Native ELF / RSS | 151.2 KiB / 1856 KiB | 310.2 KiB / 2260 KiB | -51% ELF |
+| LLVM Tests | 15/15 passed (1.22s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Zero-copy network packet dissector/builder (**Ethernet II, 802.1Q/802.1ad QinQ VLAN, ARP, IPv4, IPv6 + extension headers, TCP + options, UDP, ICMPv4, ICMPv6**) and streaming **PCAP & PCAPNG** reader/writer in pure **Blood `v0.0.26`**.
 
